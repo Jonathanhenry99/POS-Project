@@ -201,6 +201,11 @@ function ScheduleTab() {
   );
 }
 
+/** "16 shift" atau "16 shift · 15 hari" bila ada hari dengan dua shift (Absensi menghitung hari). */
+function shiftCount(p: { shifts: unknown[]; workDays?: number }): string {
+  return `${p.shifts.length} shift${p.workDays !== undefined && p.workDays !== p.shifts.length ? ` · ${p.workDays} hari` : ''}`;
+}
+
 const STATUS_OPTIONS = (Object.keys(SCHEDULE_STATUS_LABEL) as ScheduleStatus[]).map((s) => ({ value: s, label: SCHEDULE_STATUS_LABEL[s] }));
 
 function CellEditor({ date, template, entries, staff, overtimeRate, onClose, onChanged }: { date: string; template: ShiftTemplate; entries: WeekEntry[]; staff: PublicUser[]; overtimeRate: number; onClose: () => void; onChanged: () => void }) {
@@ -386,7 +391,9 @@ function PayrollTab({ month }: { month: string }) {
                   <span className="min-w-36 flex-1">
                     <span className="block font-bold">{p.name}</span>
                     <span className="text-sm text-fg-muted">
-                      {ROLE_LABEL[p.role as PublicUser['role']] ?? p.role} · {p.shifts.length} shift{p.absences.length ? ` · ${p.absences.length} tidak masuk` : ''}
+                      {ROLE_LABEL[p.role as PublicUser['role']] ?? p.role} · {shiftCount(p)}
+                      {p.absences.length ? ` · ${p.absences.length} tidak masuk` : ''}
+                      {p.pending?.length ? ` · ${p.pending.length} belum absen` : ''}
                     </span>
                   </span>
                   <Money label="Gaji" value={p.gross} />
@@ -400,6 +407,11 @@ function PayrollTab({ month }: { month: string }) {
                     <Breakdown title="Shift" empty="Belum ada shift masuk">
                       {groupShifts(p).map((g) => (
                         <Line key={g.key} label={`${g.name} × ${g.count}`} hint={`@ ${formatRupiah(g.fee)}`} value={g.count * g.fee} />
+                      ))}
+                      {(p.pending ?? []).map((a) => (
+                        <p key={`p${a.date}${a.templateName}`} className="text-xs text-fg-muted">
+                          {dayLabel(a.date, 'short')} {a.templateName}: belum absen, dibayar setelah absen
+                        </p>
                       ))}
                       {p.absences.map((a) => (
                         <p key={`${a.date}${a.templateName}`} className="text-xs text-danger">
@@ -833,7 +845,7 @@ function Payslip({ slip }: { slip: SlipData }) {
         {groupShifts(slip).map((g) => (
           <SlipLine key={g.key} label={`${g.name} × ${g.count} shift`} hint={`@ ${formatRupiah(g.fee)}`} value={g.count * g.fee} />
         ))}
-        <SlipLine label="Jumlah gaji shift" value={slip.gross} strong />
+        <SlipLine label={`Jumlah gaji shift (${shiftCount(slip)})`} value={slip.gross} strong />
       </SlipSection>
       {(slip.overtime ?? []).length > 0 && (
         <SlipSection title="Lembur">
@@ -860,6 +872,9 @@ function Payslip({ slip }: { slip: SlipData }) {
         <span className="font-bold">Total diterima</span>
         <span className="text-xl font-extrabold tabular">{formatRupiah(slip.takeHome)}</span>
       </div>
+      {(slip.pending ?? []).length > 0 && (
+        <p className="mt-3 text-xs text-[#55605a]">Belum absen (belum dibayar): {slip.pending!.map((a) => dayLabel(a.date, 'short')).join(', ')}</p>
+      )}
       {slip.absences.length > 0 && (
         <p className="mt-3 text-xs text-[#55605a]">
           Tidak masuk (tidak dibayar): {slip.absences.map((a) => `${dayLabel(a.date, 'short')} (${a.note === NO_ATTENDANCE_NOTE ? 'tidak absen' : SCHEDULE_STATUS_LABEL[a.status]})`).join(', ')}

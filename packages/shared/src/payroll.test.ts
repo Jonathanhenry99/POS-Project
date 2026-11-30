@@ -75,18 +75,38 @@ it('lembur: jam x tarif saat dicatat, masuk gaji; lembur di hari izin tidak diba
 });
 
 it('gaji mengikuti absen: sebelum absensi dipakai dianggap masuk, setelahnya tanpa absen = tidak masuk, hari ini belum dinilai', () => {
-  const e = (date: string, status: ScheduleEntry['status'] = 'masuk') => ({ id: date, date, templateId: 't', userId: 'u', userName: 'U', status, note: '' });
+  const e = (date: string, status: ScheduleEntry['status'] = 'masuk'): ScheduleEntry => ({ id: date, date, templateId: 't', userId: 'u', userName: 'U', status, note: '' });
   const out = applyAttendance([e('2026-11-03'), e('2026-11-06'), e('2026-11-07'), e('2026-11-08', 'sakit'), e('2026-11-10')], {
     countFrom: '2026-11-06',
     today: '2026-11-10',
     attended: new Set(['2026-11-07|u']),
   });
-  expect(out.map((x) => [x.date, x.status, x.note])).toEqual([
-    ['2026-11-03', 'masuk', ''],
-    ['2026-11-06', 'alpa', 'Tidak absen'],
-    ['2026-11-07', 'masuk', ''],
-    ['2026-11-08', 'sakit', ''],
-    ['2026-11-10', 'masuk', ''],
+  expect(out.map((x) => [x.date, x.status, x.note, !!x.pending])).toEqual([
+    ['2026-11-03', 'masuk', '', false],
+    ['2026-11-06', 'alpa', 'Tidak absen', false],
+    ['2026-11-07', 'masuk', '', false],
+    ['2026-11-08', 'sakit', '', false],
+    // Hari ini belum absen: belum dinilai, belum dibayar.
+    ['2026-11-10', 'masuk', '', true],
   ]);
   expect(applyAttendance([e('2026-11-06')], { countFrom: null, today: '2026-11-10', attended: new Set() })[0].status).toBe('masuk');
+});
+
+it('gaji = absensi: dua shift sehari dihitung 2 shift tapi 1 hari; sakit di hari yang sama tanpa absen menggugurkan shift masuknya', () => {
+  const tpl: ShiftTemplate[] = [
+    { id: 's1', name: 'Shift 1', startTime: '09:00', endTime: '16:00', role: null, sort: 0, active: true, rates: [{ fee: 70000, effectiveFrom: '2026-01-01' }] },
+    { id: 's2', name: 'Shift 2', startTime: '15:00', endTime: '22:00', role: null, sort: 1, active: true, rates: [{ fee: 75000, effectiveFrom: '2026-01-01' }] },
+  ];
+  const e = (date: string, templateId: string, status: ScheduleEntry['status'] = 'masuk') => ({ id: `${date}${templateId}`, date, templateId, userId: 'd', userName: 'Daffa', status, note: '' });
+  const entries = applyAttendance(
+    // 2 Nov: masuk Shift 1 + sakit Shift 2, sebelum absensi dihitung; 7 Nov: dua shift dan absen; 30 Nov (hari ini): belum absen.
+    [e('2026-11-02', 's1'), e('2026-11-02', 's2', 'sakit'), e('2026-11-07', 's1'), e('2026-11-07', 's2'), e('2026-11-30', 's1')],
+    { countFrom: '2026-11-06', today: '2026-11-30', attended: new Set(['2026-11-07|d']) },
+  );
+  const [p] = computePayroll({ month: '2026-11', users: [{ id: 'd', name: 'Daffa', role: 'barista' }], templates: tpl, entries, kasbon: [], weeks: [] });
+  expect(p.shifts.map((x) => `${x.date} ${x.templateName}`)).toEqual(['2026-11-07 Shift 1', '2026-11-07 Shift 2']);
+  expect(p.workDays).toBe(1);
+  expect(p.pending).toEqual([{ date: '2026-11-30', templateName: 'Shift 1' }]);
+  expect(p.absences.map((a) => [a.date, a.status])).toEqual([['2026-11-02', 'sakit'], ['2026-11-02', 'sakit']]);
+  expect(p.gross).toBe(145000);
 });

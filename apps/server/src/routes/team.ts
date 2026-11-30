@@ -49,7 +49,7 @@ async function loadEntries(db: Db, from: string, to: string): Promise<ScheduleEn
        e.start_time as "startTime", e.end_time as "endTime",
        e.overtime_hours::float8 as "overtimeHours", e.overtime_rate as "overtimeRate", e.overtime_note as "overtimeNote"
      from schedule_entries e join users u on u.id = e.user_id join shift_templates t on t.id = e.template_id
-     where e.date between $1 and $2 order by e.date, t.sort, u.name`,
+     where e.date between $1 and $2 and t.deleted_at is null order by e.date, t.sort, u.name`,
     [from, to],
   );
   return rows;

@@ -33,6 +33,8 @@ export interface ScheduleEntry {
   overtimeHours?: number;
   overtimeRate?: number;
   overtimeNote?: string;
+  /** Hari ini/mendatang dan belum ada absen: belum dinilai, belum dibayar (lihat applyAttendance). */
+  pending?: boolean;
 }
 export interface Kasbon {
   id: string;
@@ -124,7 +126,7 @@ export interface WeekBonus {
 
 export function computeWeekBonus(week: BonusWeekInput, entries: ScheduleEntry[], tiers: BonusTier[]): WeekBonus {
   const weekEnd = addDaysIso(week.weekStart, 6);
-  const counted = entries.filter((e) => e.status === 'masuk' && e.date >= week.weekStart && e.date <= weekEnd);
+  const counted = entries.filter((e) => e.status === 'masuk' && !e.pending && e.date >= week.weekStart && e.date <= weekEnd);
   const omset = week.omsetOverride ?? week.posOmset;
   const bonus = teamBonus(omset, tiers);
   const perShift = counted.length ? bonus / counted.length : 0;
@@ -146,8 +148,12 @@ export interface PersonPayroll {
   name: string;
   role: string;
   shifts: PayrollLine[];
+  /** Jumlah hari masuk (satu hari bisa berisi lebih dari satu shift). Sama dengan Hadir di Absensi. */
+  workDays?: number;
   /** Shift terjadwal yang tidak dihitung (izin/sakit/tidak masuk). */
   absences: { date: string; templateName: string; status: ScheduleStatus; note: string }[];
+  /** Shift hari ini/mendatang yang belum ada absennya: belum dibayar sampai ia absen. */
+  pending?: { date: string; templateName: string }[];
   gross: number;
   overtime: { date: string; templateName: string; hours: number; rate: number; amount: number; note: string }[];
   overtimeTotal: number;
@@ -162,19 +168,35 @@ export interface PersonPayroll {
 export const NO_ATTENDANCE_NOTE = 'Tidak absen';
 
 /**
- * Gaji mengikuti absen: sejak absensi dihitung (`countFrom`), jadwal "masuk" yang sudah lewat tanpa absen di hari itu
- * menjadi tidak masuk (tidak dibayar, tidak dihitung bonus/lembur). Jadwal sebelum `countFrom` dianggap masuk; hari
- * ini dan setelahnya belum dinilai. `attended` berisi kunci `tanggal|userId` yang ada absennya.
+ * Gaji mengikuti absen, dengan aturan yang sama seperti rekap Absensi, untuk setiap jadwal "masuk":
+ * - ada absen hari itu: dibayar;
+ * - orang itu juga tercatat izin/sakit/alpa hari itu: ikut status tersebut (tidak dibayar);
+ * - sebelum absensi dihitung (`countFrom`): dianggap masuk;
+ * - sudah lewat tanpa absen: tidak masuk ("Tidak absen", tidak dibayar);
+ * - hari ini/mendatang tanpa absen: belum dinilai (`pending`), belum dibayar.
+ * `attended` berisi kunci `tanggal|userId` yang ada absennya. countFrom null = absensi tidak dipakai: ikut jadwal saja.
  */
-export function applyAttendance<T extends { date: string; userId: string; status: ScheduleStatus; note: string }>(
+export function applyAttendance<T extends { date: string; userId: string; status: ScheduleStatus; note: string; pending?: boolean }>(
   entries: T[],
   opts: { countFrom: string | null; today: string; attended: Set<string> },
 ): T[] {
   const from = opts.countFrom;
   if (!from) return entries;
-  return entries.map((e) =>
-    e.status === 'masuk' && e.date >= from && e.date < opts.today && !opts.attended.has(`${e.date}|${e.userId}`) ? { ...e, status: 'alpa' as const, note: NO_ATTENDANCE_NOTE } : e,
-  );
+  const rank = { sakit: 3, izin: 2, alpa: 1, masuk: 0 } as const;
+  const leave = new Map<string, ScheduleStatus>();
+  for (const e of entries) {
+    const k = `${e.date}|${e.userId}`;
+    if (e.status !== 'masuk' && rank[e.status] > rank[leave.get(k) ?? 'masuk']) leave.set(k, e.status);
+  }
+  return entries.map((e) => {
+    const k = `${e.date}|${e.userId}`;
+    if (e.status !== 'masuk' || opts.attended.has(k)) return e;
+    const off = leave.get(k);
+    if (off) return { ...e, status: off, note: '' };
+    if (e.date < from) return e;
+    if (e.date < opts.today) return { ...e, status: 'alpa' as const, note: NO_ATTENDANCE_NOTE };
+    return { ...e, pending: true };
+  });
 }
 
 export function computePayroll(input: {
@@ -193,18 +215,19 @@ export function computePayroll(input: {
     .filter((u) => ids.has(u.id))
     .map((u) => {
       const mine = inMonth.filter((e) => e.userId === u.id).sort((a, b) => a.date.localeCompare(b.date) || (tpl.get(a.templateId)?.sort ?? 0) - (tpl.get(b.templateId)?.sort ?? 0));
-      const shifts = mine.filter((e) => e.status === 'masuk').map((e) => ({ date: e.date, templateId: e.templateId, templateName: tpl.get(e.templateId)?.name ?? 'Shift', fee: feeOn(tpl.get(e.templateId), e.date) }));
+      const shifts = mine.filter((e) => e.status === 'masuk' && !e.pending).map((e) => ({ date: e.date, templateId: e.templateId, templateName: tpl.get(e.templateId)?.name ?? 'Shift', fee: feeOn(tpl.get(e.templateId), e.date) }));
+      const pending = mine.filter((e) => e.status === 'masuk' && e.pending).map((e) => ({ date: e.date, templateName: tpl.get(e.templateId)?.name ?? 'Shift' }));
       const absences = mine.filter((e) => e.status !== 'masuk').map((e) => ({ date: e.date, templateName: tpl.get(e.templateId)?.name ?? 'Shift', status: e.status, note: e.note }));
       const kasbon = input.kasbon.filter((k) => k.userId === u.id && k.date >= from && k.date <= to).sort((a, b) => a.date.localeCompare(b.date));
       const bonuses = input.weeks.filter((w) => w.people[u.id]).map((w) => ({ weekStart: w.weekStart, weekEnd: w.weekEnd, ...w.people[u.id] }));
       const gross = shifts.reduce((n, s) => n + s.fee, 0);
       // Lembur hanya untuk shift yang benar-benar masuk.
       const overtime = mine
-        .filter((e) => e.status === 'masuk' && (e.overtimeHours ?? 0) > 0)
+        .filter((e) => e.status === 'masuk' && !e.pending && (e.overtimeHours ?? 0) > 0)
         .map((e) => ({ date: e.date, templateName: tpl.get(e.templateId)?.name ?? 'Shift', hours: e.overtimeHours!, rate: e.overtimeRate ?? 0, amount: Math.round(e.overtimeHours! * (e.overtimeRate ?? 0)), note: e.overtimeNote ?? '' }));
       const overtimeTotal = overtime.reduce((n, o) => n + o.amount, 0);
       const kasbonTotal = kasbon.reduce((n, k) => n + k.amount, 0);
       const bonusTotal = bonuses.reduce((n, b) => n + b.bonus, 0);
-      return { userId: u.id, name: u.name, role: u.role, shifts, absences, gross, overtime, overtimeTotal, kasbon, kasbonTotal, bonuses, bonusTotal, takeHome: gross + overtimeTotal - kasbonTotal + bonusTotal };
+      return { userId: u.id, name: u.name, role: u.role, shifts, workDays: new Set(shifts.map((x) => x.date)).size, absences, pending, gross, overtime, overtimeTotal, kasbon, kasbonTotal, bonuses, bonusTotal, takeHome: gross + overtimeTotal - kasbonTotal + bonusTotal };
     });
 }
