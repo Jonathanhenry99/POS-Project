@@ -1,6 +1,5 @@
-import { Banknote, CalendarDays, ClipboardCopy, ClipboardPaste, Clock, Copy, FileText, Gift, Plus, Printer, Settings2, Trash2, Wallet } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { Banknote, CalendarDays, ClipboardCopy, ClipboardPaste, Clock, Copy, FileDown, FileText, Gift, ImageDown, Plus, Settings2, Share2, Trash2, Wallet } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import {
   addDaysIso,
@@ -27,6 +26,9 @@ import { SearchSelect } from '../../components/SearchSelect';
 import { WeekNav, WeekSchedule } from '../../components/WeekSchedule';
 import { Badge, Button, Card, DeleteButton, Empty, ErrorNote, Field, Modal, MoneyInput, Spinner, TextInput, Toggle, cx, inputClass } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
+import { useBrandLogo } from '../../lib/brand';
+import { jpegToPdf } from '../../lib/jpeg-pdf';
+import { canvasToJpeg, renderSlip, type SlipLineView, type SlipView } from '../../lib/payslip-image';
 import { currentWeekStart, dayLabel, hours, shiftTone, useWeek, weekLabel } from '../../lib/schedule';
 import { PageHeader } from './AdminRoutes';
 import { storeTimezone, today, useApi } from './hooks';
@@ -759,6 +761,34 @@ function SlipTab({ month }: { month: string }) {
 function SlipModal({ id, onClose, onDeleted }: { id: string; onClose: () => void; onDeleted: () => void }) {
   const { data } = useApi<{ id: string; data: SlipData }>(`/payslips/${id}`);
   const slip = data?.data;
+  const logo = useBrandLogo();
+  const [image, setImage] = useState<{ url: string; blob: Blob; width: number; height: number } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState('');
+
+  // Satu gambar untuk pratinjau, JPG, PDF, dan bagikan: yang terlihat sama dengan yang diunduh.
+  useEffect(() => {
+    if (!slip) return;
+    let alive = true;
+    let url = '';
+    void (async () => {
+      try {
+        const canvas = await renderSlip(slipView(slip, logo));
+        const blob = await canvasToJpeg(canvas);
+        url = URL.createObjectURL(blob);
+        if (alive) setImage({ url, blob, width: canvas.width, height: canvas.height });
+        else URL.revokeObjectURL(url);
+      } catch {
+        if (alive) setFailed(true);
+      }
+    })();
+    return () => {
+      alive = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [slip, logo]);
+
+  const fileName = slip ? `Slip gaji ${slip.name} ${capitalize(monthLabel(slip.month))}` : 'Slip gaji';
   const remove = async () => {
     const ok = await confirmDialog({ title: 'Hapus slip gaji?', message: 'Slip ini dihapus. Data jadwal, kasbon, dan bonus tidak berubah; slip bisa dibuat lagi kapan saja.', confirmLabel: 'Hapus slip', danger: true });
     if (!ok) return;
@@ -779,6 +809,43 @@ function SlipModal({ id, onClose, onDeleted }: { id: string; onClose: () => void
       toast('Tidak bisa menyalin di perangkat ini', 'error');
     }
   };
+  const save = (blob: Blob, name: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  };
+  const downloadJpg = () => {
+    if (!image) return;
+    save(image.blob, `${fileName}.jpg`);
+    toast('Slip diunduh (JPG)');
+  };
+  const downloadPdf = async () => {
+    if (!image) return;
+    setBusy('pdf');
+    try {
+      const pdf = jpegToPdf(new Uint8Array(await image.blob.arrayBuffer()), image.width, image.height, { title: fileName });
+      save(new Blob([pdf], { type: 'application/pdf' }), `${fileName}.pdf`);
+      toast('Slip diunduh (PDF)');
+    } finally {
+      setBusy('');
+    }
+  };
+  const file = image ? new File([image.blob], `${fileName}.jpg`, { type: 'image/jpeg' }) : null;
+  const canShare = !!file && typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] });
+  const share = async () => {
+    if (!file) return;
+    try {
+      await navigator.share({ files: [file], title: fileName });
+    } catch (e) {
+      if ((e as Error).name !== 'AbortError') toast('Tidak bisa membagikan dari perangkat ini', 'error');
+    }
+  };
+
   return (
     <Modal
       open
@@ -790,129 +857,74 @@ function SlipModal({ id, onClose, onDeleted }: { id: string; onClose: () => void
           <DeleteButton onClick={() => void remove()} />
           <div className="flex flex-1 flex-wrap justify-end gap-2">
             <Button variant="outline" icon={<ClipboardCopy className="size-5" />} disabled={!slip} onClick={() => void copy()}>
-              Salin untuk WhatsApp
+              Salin teks
             </Button>
-            <Button icon={<Printer className="size-5" />} disabled={!slip} onClick={() => printSlip(slip!)}>
-              Cetak / Simpan PDF
+            {canShare && (
+              <Button variant="outline" icon={<Share2 className="size-5" />} onClick={() => void share()}>
+                Bagikan
+              </Button>
+            )}
+            <Button variant="outline" icon={<ImageDown className="size-5" />} disabled={!image} onClick={downloadJpg}>
+              Unduh JPG
+            </Button>
+            <Button icon={<FileDown className="size-5" />} disabled={!image} loading={busy === 'pdf'} onClick={() => void downloadPdf()}>
+              Unduh PDF
             </Button>
           </div>
         </>
       }
     >
-      {!slip ? <Spinner className="mx-auto my-8" /> : <Payslip slip={slip} />}
-      {slip &&
-        createPortal(
-          <div className="print-root">
-            <Payslip slip={slip} />
-          </div>,
-          document.body,
-        )}
+      {failed ? (
+        <ErrorNote>Slip tidak bisa digambar di perangkat ini. Pakai Salin teks.</ErrorNote>
+      ) : !image ? (
+        <div className="skeleton mx-auto aspect-[1/1.4] w-full max-w-xl rounded-2xl" />
+      ) : (
+        <img src={image.url} alt={fileName} className="animate-fade-in mx-auto w-full max-w-xl rounded-2xl border border-line shadow-card" />
+      )}
     </Modal>
   );
 }
 
-/** Nama berkas PDF mengikuti judul halaman saat mencetak: "Slip gaji Restu November 2026". */
-function printSlip(slip: SlipData) {
-  const prev = document.title;
-  document.title = `Slip gaji ${slip.name} ${monthLabel(slip.month)}`;
-  const restore = () => {
-    document.title = prev;
-    window.removeEventListener('afterprint', restore);
-  };
-  window.addEventListener('afterprint', restore);
-  window.print();
-}
+const capitalize = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
-function Payslip({ slip }: { slip: SlipData }) {
+/** Data slip -> isi gambar slip (teks siap tampil). */
+function slipView(slip: SlipData, logo: string): SlipView {
   const tz = storeTimezone();
-  return (
-    <article className="print-area mx-auto max-w-xl rounded-2xl border border-line bg-white p-6 text-[#101513]">
-      <header className="flex items-start justify-between gap-4 border-b border-dashed border-[#c8d2ca] pb-4">
-        <div>
-          <p className="text-lg font-extrabold">{slip.storeName}</p>
-          {slip.storeAddress && <p className="text-xs text-[#55605a]">{slip.storeAddress}</p>}
-        </div>
-        <div className="text-right">
-          <p className="text-xs font-bold tracking-widest text-[#55605a] uppercase">Slip gaji</p>
-          <p className="font-semibold capitalize">{monthLabel(slip.month)}</p>
-        </div>
-      </header>
-      <p className="mt-4 text-sm">
-        <span className="text-[#55605a]">Nama: </span>
-        <b>{slip.name}</b> · {ROLE_LABEL[slip.role as PublicUser['role']] ?? slip.role}
-      </p>
-      <SlipSection title="Gaji shift">
-        {groupShifts(slip).map((g) => (
-          <SlipLine key={g.key} label={`${g.name} × ${g.count} shift`} hint={`@ ${formatRupiah(g.fee)}`} value={g.count * g.fee} />
-        ))}
-        <SlipLine label={`Jumlah gaji shift (${shiftCount(slip)})`} value={slip.gross} strong />
-      </SlipSection>
-      {(slip.overtime ?? []).length > 0 && (
-        <SlipSection title="Lembur">
-          {slip.overtime.map((o) => (
-            <SlipLine key={`${o.date}${o.templateName}`} label={`${dayLabel(o.date, 'short')} · ${String(o.hours).replace('.', ',')} jam`} hint={`@ ${formatRupiah(o.rate)}/jam${o.note ? ` · ${o.note}` : ''}`} value={o.amount} />
-          ))}
-        </SlipSection>
-      )}
-      {slip.bonuses.length > 0 && (
-        <SlipSection title="Bonus tim">
-          {slip.bonuses.map((b) => (
-            <SlipLine key={b.weekStart} label={`Minggu ${weekLabel(b.weekStart)}`} hint={b.disqualified ? 'tidak memenuhi syarat' : `${b.shifts} shift`} value={b.bonus} />
-          ))}
-        </SlipSection>
-      )}
-      {slip.kasbon.length > 0 && (
-        <SlipSection title="Potongan kasbon">
-          {slip.kasbon.map((k) => (
-            <SlipLine key={k.id} label={`${dayLabel(k.date, 'short')}${k.note ? ` · ${k.note}` : ''}`} value={-k.amount} />
-          ))}
-        </SlipSection>
-      )}
-      <div className="mt-4 flex items-center justify-between rounded-xl bg-[#ecf9d4] px-4 py-3">
-        <span className="font-bold">Total diterima</span>
-        <span className="text-xl font-extrabold tabular">{formatRupiah(slip.takeHome)}</span>
-      </div>
-      {(slip.pending ?? []).length > 0 && (
-        <p className="mt-3 text-xs text-[#55605a]">Belum absen (belum dibayar): {slip.pending!.map((a) => dayLabel(a.date, 'short')).join(', ')}</p>
-      )}
-      {slip.absences.length > 0 && (
-        <p className="mt-3 text-xs text-[#55605a]">
-          Tidak masuk (tidak dibayar): {slip.absences.map((a) => `${dayLabel(a.date, 'short')} (${a.note === NO_ATTENDANCE_NOTE ? 'tidak absen' : SCHEDULE_STATUS_LABEL[a.status]})`).join(', ')}
-        </p>
-      )}
-      <footer className="mt-8 grid grid-cols-2 gap-6 text-center text-xs text-[#55605a]">
-        <div>
-          <p>Diterima oleh</p>
-          <p className="mt-12 border-t border-[#c8d2ca] pt-1 font-semibold text-[#101513]">{slip.name}</p>
-        </div>
-        <div>
-          <p>Owner</p>
-          <p className="mt-12 border-t border-[#c8d2ca] pt-1">&nbsp;</p>
-        </div>
-      </footer>
-      <p className="mt-4 text-center text-[10px] text-[#66716b]">Dibuat {new Date(slip.generatedAt).toLocaleString('id-ID', { timeZone: tz })}</p>
-    </article>
-  );
-}
-
-function SlipSection({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <section className="mt-4">
-      <p className="mb-1 text-xs font-bold tracking-wide text-[#55605a] uppercase">{title}</p>
-      <div className="flex flex-col gap-1">{children}</div>
-    </section>
-  );
-}
-
-function SlipLine({ label, hint, value, strong }: { label: string; hint?: string; value: number; strong?: boolean }) {
-  return (
-    <div className={cx('flex items-baseline justify-between gap-3 text-sm', strong && 'border-t border-[#e3e9e4] pt-1 font-bold')}>
-      <span>
-        {label} {hint && <span className="text-xs text-[#66716b]">{hint}</span>}
-      </span>
-      <span className="tabular">{value < 0 ? `−${formatNumber(-value)}` : formatNumber(value)}</span>
-    </div>
-  );
+  const { from, to } = monthRange(slip.month);
+  const month = capitalize(monthLabel(slip.month));
+  const days = (list: { date: string }[]) => new Set(list.map((x) => x.date)).size;
+  const missed = days(slip.absences);
+  const pending = slip.pending ?? [];
+  const earnings: SlipLineView[] = groupShifts(slip).map((g) => ({ label: `${g.name} × ${g.count}`, hint: `@ ${formatRupiah(g.fee)}`, value: g.count * g.fee }));
+  if (!earnings.length) earnings.push({ label: 'Gaji shift', value: 0 });
+  for (const o of slip.overtime ?? []) earnings.push({ label: `Lembur ${dayLabel(o.date, 'short')}`, hint: `${String(o.hours).replace('.', ',')} jam`, value: o.amount });
+  for (const b of slip.bonuses) if (b.bonus > 0 || b.disqualified) earnings.push({ label: `Bonus tim ${weekLabel(b.weekStart)}`, hint: b.disqualified ? 'tidak memenuhi syarat' : `${b.shifts} shift`, value: b.bonus });
+  const absenceText = slip.absences
+    .filter((a, i, all) => all.findIndex((x) => x.date === a.date) === i)
+    .map((a) => `${dayLabel(a.date, 'short')} (${a.note === NO_ATTENDANCE_NOTE ? 'tidak absen' : SCHEDULE_STATUS_LABEL[a.status].toLowerCase()})`);
+  return {
+    storeName: slip.storeName,
+    storeAddress: slip.storeAddress,
+    logo,
+    month,
+    period: `${Number(from.slice(8))}–${Number(to.slice(8))} ${month}`,
+    name: slip.name,
+    role: ROLE_LABEL[slip.role as PublicUser['role']] ?? slip.role,
+    stats: [
+      { label: 'Shift dibayar', value: String(slip.shifts.length), tone: 'good' as const },
+      { label: 'Hari masuk', value: String(slip.workDays ?? days(slip.shifts)) },
+      { label: 'Tidak masuk', value: String(missed), tone: missed ? ('bad' as const) : undefined },
+      ...(pending.length ? [{ label: 'Belum absen', value: String(days(pending)), tone: 'warn' as const }] : []),
+    ],
+    earnings,
+    deductions: slip.kasbon.map((k) => ({ label: `Kasbon ${dayLabel(k.date, 'short')}`, hint: k.note || undefined, value: -k.amount })),
+    takeHome: slip.takeHome,
+    notes: [
+      ...(absenceText.length ? [`Tidak masuk, tidak dibayar: ${absenceText.join(', ')}.`] : []),
+      ...(pending.length ? [`Belum absen, belum dibayar: ${pending.map((a) => dayLabel(a.date, 'short')).join(', ')}.`] : []),
+    ],
+    generated: `Dibuat ${new Date(slip.generatedAt).toLocaleString('id-ID', { timeZone: tz, dateStyle: 'medium', timeStyle: 'short' })} · ${slip.storeName}`,
+  };
 }
 
 function slipText(s: SlipData): string {
