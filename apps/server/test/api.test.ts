@@ -1699,3 +1699,22 @@ describe('kasir masih buka: tutup paksa owner & penyamaan tablet', () => {
     expect((await pool.query('select counted_cash from shifts where id = $1', [shift.id])).rows[0].counted_cash).toBe(counted);
   });
 });
+
+describe('penyimpanan database', () => {
+  it('owner melihat total, porsi foto & transaksi, pertumbuhan 30 hari; batas paket bisa diubah; selain owner online ditolak', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    await request(app).get('/api/admin/storage').set(asDevice('kasir')).expect(403);
+    const s = (await request(app).get('/api/admin/storage').set(H).expect(200)).body;
+    expect(s.total).toBeGreaterThan(0);
+    expect(s.limitMb).toBe(512);
+    expect(s.parts.selfie.count).toBeGreaterThan(0);
+    expect(s.parts.selfie.bytes).toBeGreaterThan(0);
+    expect(s.parts.orders.count).toBeGreaterThan(0);
+    expect(s.growth30d).toBeGreaterThan(0);
+    const sum = s.parts.selfie.bytes + s.parts.proof.bytes + s.parts.orders.bytes + s.parts.other.bytes;
+    expect(sum).toBeGreaterThanOrEqual(s.total);
+    await request(app).put('/api/admin/storage/limit').set(H).send({ mb: 10 }).expect(400);
+    await request(app).put('/api/admin/storage/limit').set(H).send({ mb: 3072 }).expect(200);
+    expect((await request(app).get('/api/admin/storage').set(H).expect(200)).body).toMatchObject({ limitMb: 3072, limitBytes: 3072 * 1024 * 1024 });
+  });
+});

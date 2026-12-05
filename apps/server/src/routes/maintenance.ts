@@ -97,3 +97,62 @@ maintenanceRouter.post('/admin/reset-sales', need('admin'), async (req, res) => 
   await stockChanged({ silent: true });
   res.json({ ok: true, removed, epoch });
 });
+
+// ---------------------------------------------------------------- penyimpanan database
+
+const STORAGE_LIMIT_KEY = 'storage_limit_mb';
+/** Bawaan = batas paket gratis Neon (0,5 GB); owner bisa mengubahnya bila paket database berbeda. */
+const DEFAULT_STORAGE_LIMIT_MB = 512;
+
+/**
+ * Pemakaian penyimpanan database: total, porsi foto (selfie absen, bukti tutup kasir) dan transaksi, serta
+ * pertumbuhan 30 hari terakhir untuk memperkirakan kapan batas paket tercapai.
+ */
+maintenanceRouter.get('/admin/storage', need('admin'), async (req, res) => {
+  ownerOnline(req);
+  const { rows } = await pool.query<Record<string, string | number | null>>(
+    `select pg_database_size(current_database())::bigint as total,
+       (select count(*)::int from attendance where photo is not null) as "selfieCount",
+       (select coalesce(sum(octet_length(photo)), 0)::bigint from attendance) as "selfieBytes",
+       (select coalesce(sum(octet_length(photo)), 0)::bigint from attendance where received_at >= now() - interval '30 days') as "selfieRecent",
+       (select count(*)::int from shift_proofs) as "proofCount",
+       (select coalesce(sum(octet_length(image)), 0)::bigint from shift_proofs) as "proofBytes",
+       (select coalesce(sum(octet_length(image)), 0)::bigint from shift_proofs where created_at >= now() - interval '30 days') as "proofRecent",
+       (select count(*)::int from orders) as "orderCount",
+       (select count(*)::int from orders where created_at >= now() - interval '30 days') as "orderRecent",
+       (pg_total_relation_size('orders') + pg_total_relation_size('order_items') + pg_total_relation_size('stock_movements'))::bigint as "orderBytes",
+       (select value from settings where key = $1) as "limitMb"`,
+    [STORAGE_LIMIT_KEY],
+  );
+  const r = rows[0];
+  const n = (k: string) => Number(r[k] ?? 0);
+  const orderBytes = n('orderBytes');
+  // Transaksi tumbuh kira-kira sebanding jumlahnya: ukuran tabel x porsi transaksi 30 hari terakhir.
+  const orderRecent = n('orderCount') ? Math.round((orderBytes * n('orderRecent')) / n('orderCount')) : 0;
+  const total = n('total');
+  const selfie = n('selfieBytes');
+  const proof = n('proofBytes');
+  res.json({
+    total,
+    limitBytes: Math.round((Number(r.limitMb) || DEFAULT_STORAGE_LIMIT_MB) * 1024 * 1024),
+    limitMb: Number(r.limitMb) || DEFAULT_STORAGE_LIMIT_MB,
+    parts: {
+      selfie: { bytes: selfie, count: n('selfieCount') },
+      proof: { bytes: proof, count: n('proofCount') },
+      orders: { bytes: orderBytes, count: n('orderCount') },
+      other: { bytes: Math.max(0, total - selfie - proof - orderBytes) },
+    },
+    growth30d: n('selfieRecent') + n('proofRecent') + orderRecent,
+  });
+});
+
+maintenanceRouter.put('/admin/storage/limit', need('admin'), async (req, res) => {
+  ownerOnline(req);
+  const b = parse(z.object({ mb: z.number().int().min(64).max(1_000_000) }), req.body);
+  await pool.query(
+    `insert into settings (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    [STORAGE_LIMIT_KEY, JSON.stringify(b.mb)],
+  );
+  await audit(pool, req.auth.user!.id, 'set', 'storage-limit', null, b);
+  res.json({ ok: true });
+});

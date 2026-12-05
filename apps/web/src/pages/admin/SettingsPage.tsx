@@ -15,6 +15,7 @@ import { NewPasswordFields, PasswordInput, passwordReady } from '../../component
 import { PageHeader } from './AdminRoutes';
 import { storeTimezone, useApi } from './hooks';
 import { EsbImportCard } from './EsbImportCard';
+import { StorageCard } from './StorageCard';
 import { NotifyCard } from './NotifyCard';
 import { PillNav } from './PillNav';
 import { PosMasterCard } from './PosMasterCard';
@@ -276,6 +277,7 @@ export function SettingsPage() {
           {section === 'notifikasi' && <NotifyCard />}
           {section === 'data' && (
             <div className="flex flex-col gap-4">
+              <StorageCard />
               <EsbImportCard />
               <ResetSales />
             </div>
