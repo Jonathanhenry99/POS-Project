@@ -7,7 +7,7 @@ import { audit, pool, tx } from '../db';
 import { HttpError, badRequest, forbidden, notFound, parse } from '../http';
 import { getCatalog, getIngredients, getSettings } from '../repo';
 import { attendanceSummaryDue } from './attendance';
-import { currentEpoch } from './maintenance';
+import { currentEpoch, pruneOldPhotos } from './maintenance';
 import { scheduleToday } from './team';
 
 export const authRouter = Router();
@@ -250,6 +250,8 @@ authRouter.delete('/devices/:id', need('admin'), async (req, res) => {
 authRouter.get('/sync/bootstrap', needDevice, async (req, res) => {
   // Tablet menyinkron tiap beberapa menit; ini sekaligus menjadi pemicu ringkasan absensi setelah jam masuk.
   await attendanceSummaryDue();
+  // Sekalian membersihkan foto lama sesuai masa simpan (paling banyak sekali sehari).
+  await pruneOldPhotos();
   const [settings, catalog, ingredients, users] = await Promise.all([
     getSettings(pool),
     getCatalog(pool),

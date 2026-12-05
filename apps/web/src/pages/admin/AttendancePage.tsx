@@ -59,7 +59,8 @@ function leaveLabel(u: { sick: number; leave: number; marked: number }): string 
 /** Absen yang dibuat offline baru tiba belakangan; selisih besar antara jam tablet dan server ditandai agar bisa dicek. */
 const DELAY_FLAG_MINUTES = 30;
 
-export function AttendancePage() {
+/** `embedded`: tampil sebagai tab di Tim & Gaji (judul halaman dari induknya). */
+export function AttendancePage({ embedded = false }: { embedded?: boolean } = {}) {
   // Bawaan: bulan ini (sejak tanggal 1, sama dengan periode gaji), supaya izin/sakit di awal bulan ikut terlihat.
   const [range, setRange] = useState<Range>(() => ({ from: `${today().slice(0, 8)}01`, to: today() }));
   const { data, error, loading, reload } = useApi<AttendanceData>(`/attendance?from=${range.from}&to=${range.to}`);
@@ -146,8 +147,8 @@ export function AttendancePage() {
   const stateOf = (userId: string, date: string) => summary.find((p) => p.id === userId)?.days.find((d) => d.date === date)?.state;
 
   return (
-    <div className="p-4">
-      <PageHeader title="Absensi" subtitle="Absen masuk karyawan dari tablet kasir atau HP masing-masing: selfie, jam kedatangan, dan lokasinya." />
+    <div className={embedded ? '' : 'p-4'}>
+      {!embedded && <PageHeader title="Absensi" subtitle="Absen masuk karyawan dari tablet kasir atau HP masing-masing: selfie, jam kedatangan, dan lokasinya." />}
       {data && !data.settings.enabled && (
         <p className="mb-4 rounded-2xl border border-warning/40 bg-warning/10 p-4 text-sm">
           Absensi belum diaktifkan. Nyalakan dan atur jam masuk di{' '}

@@ -156,3 +156,78 @@ maintenanceRouter.put('/admin/storage/limit', need('admin'), async (req, res) =>
   await audit(pool, req.auth.user!.id, 'set', 'storage-limit', null, b);
   res.json({ ok: true });
 });
+
+// ---------------------------------------------------------------- hapus otomatis foto lama
+
+const RETENTION_KEY = 'photo_retention';
+export interface PhotoRetention {
+  /** Selfie absen dihapus setelah sekian bulan; 0 = simpan selamanya. */
+  selfieMonths: number;
+  /** Foto bukti tutup kasir dihapus setelah sekian bulan; 0 = simpan selamanya. */
+  proofMonths: number;
+  lastRun?: string;
+  lastRemoved?: { selfie: number; proof: number };
+}
+/** Bawaan disetujui owner: selfie disimpan 3 bulan; foto bukti kasir disimpan selamanya sampai owner mengubahnya. */
+const DEFAULT_RETENTION: PhotoRetention = { selfieMonths: 3, proofMonths: 0 };
+
+async function getRetention(db: Db = pool): Promise<PhotoRetention> {
+  const { rows } = await db.query<{ value: PhotoRetention }>('select value from settings where key = $1', [RETENTION_KEY]);
+  return { ...DEFAULT_RETENTION, ...rows[0]?.value };
+}
+
+/**
+ * Hapus foto yang lebih tua dari masa simpan; catatan absen & bukti kasirnya tetap. Dipicu sinkron tablet (tiap
+ * beberapa menit) tetapi paling banyak sekali sehari, jadi tidak butuh penjadwal terpisah.
+ */
+export async function pruneOldPhotos(force = false): Promise<{ selfie: number; proof: number } | null> {
+  try {
+    const r = await getRetention();
+    if (!force && r.lastRun && Date.now() - new Date(r.lastRun).getTime() < 20 * 3600_000) return null;
+    const removed = await tx(async (c) => {
+      const selfie = r.selfieMonths
+        ? ((
+            await c.query(
+              `update attendance set photo = null, photo_mime = null
+               where photo is not null and business_date < (current_date - make_interval(months => $1))`,
+              [r.selfieMonths],
+            )
+          ).rowCount ?? 0)
+        : 0;
+      const proof = r.proofMonths
+        ? ((await c.query(`update shift_proofs set image = null where image is not null and created_at < now() - make_interval(months => $1)`, [r.proofMonths])).rowCount ?? 0)
+        : 0;
+      await c.query(
+        `insert into settings (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value, updated_at = now()`,
+        [RETENTION_KEY, JSON.stringify({ selfieMonths: r.selfieMonths, proofMonths: r.proofMonths, lastRun: new Date().toISOString(), lastRemoved: { selfie, proof } })],
+      );
+      return { selfie, proof };
+    });
+    if (removed.selfie || removed.proof) await audit(pool, null, 'prune-photos', 'storage', null, removed);
+    return removed;
+  } catch (e) {
+    console.error('[prune-photos]', e);
+    return null;
+  }
+}
+
+maintenanceRouter.get('/admin/photo-retention', need('admin'), async (req, res) => {
+  ownerOnline(req);
+  res.json(await getRetention());
+});
+
+const MONTHS = z.union([z.literal(0), z.literal(1), z.literal(3), z.literal(6), z.literal(12), z.literal(24)]);
+
+/** Ubah masa simpan foto lalu langsung bersihkan, supaya owner melihat hasilnya. */
+maintenanceRouter.put('/admin/photo-retention', need('admin'), async (req, res) => {
+  ownerOnline(req);
+  const b = parse(z.object({ selfieMonths: MONTHS, proofMonths: MONTHS }), req.body);
+  const prev = await getRetention();
+  await pool.query(
+    `insert into settings (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    [RETENTION_KEY, JSON.stringify({ ...prev, ...b })],
+  );
+  await audit(pool, req.auth.user!.id, 'set', 'photo-retention', null, b);
+  const removed = await pruneOldPhotos(true);
+  res.json({ ...(await getRetention()), removed });
+});

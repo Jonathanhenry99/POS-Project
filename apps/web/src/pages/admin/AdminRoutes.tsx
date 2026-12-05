@@ -12,7 +12,6 @@ import {
   Receipt,
   Settings,
   CalendarClock,
-  Fingerprint,
   Users,
   X,
   ShieldCheck,
@@ -30,7 +29,6 @@ import { AppModeButton } from '../../components/AppModeButton';
 import { Sidebar, SidebarProfile, SidebarToggle, useSidebarPreference } from '../../components/ui/sidebar';
 import { useApp } from '../../lib/state';
 import { ApprovalBanner } from './ApprovalBanner';
-import { AttendancePage } from './AttendancePage';
 import { TeamPage } from './TeamPage';
 import { DashboardPage } from './DashboardPage';
 import { InventoryPage } from './InventoryPage';
@@ -92,8 +90,7 @@ const NAV: NavGroup[] = [
     ],
   },
   { label: 'Pengaturan Menu', icon: Coffee, to: '/admin/menu' },
-  { label: 'Jadwal & Gaji', icon: CalendarClock, to: '/admin/tim' },
-  { label: 'Absensi', icon: Fingerprint, to: '/admin/absensi' },
+  { label: 'Tim & Gaji', icon: CalendarClock, to: '/admin/tim' },
   { label: 'Hak Akses', icon: Users, to: '/admin/pengguna' },
   { label: 'Pengaturan', icon: Settings, to: '/admin/pengaturan' },
 ];
@@ -114,8 +111,7 @@ const TITLES: [prefix: string, title: string][] = [
   ['/admin/stok', 'Inventori › Stok Bahan'],
   ['/admin/resep', 'Inventori › Resep & HPP'],
   ['/admin/menu', 'Pengaturan Menu'],
-  ['/admin/absensi', 'Absensi'],
-  ['/admin/tim', 'Jadwal & Gaji'],
+  ['/admin/tim', 'Tim & Gaji'],
   ['/admin/pengguna', 'Hak Akses'],
   ['/admin/pengaturan', 'Pengaturan'],
   ['/admin', 'Dashboard'],
@@ -295,7 +291,7 @@ export default function AdminRoutes() {
               <Route path="stok" element={<InventoryPage />} />
               <Route path="menu" element={<MenuPage />} />
               <Route path="resep" element={<RecipesPage />} />
-              <Route path="absensi" element={<AttendancePage />} />
+              <Route path="absensi" element={<Navigate to="/admin/tim?tab=absensi" replace />} />
               <Route path="tim" element={<TeamPage />} />
               <Route path="pengguna" element={<UsersPage />} />
               <Route path="pengaturan" element={<SettingsPage />} />

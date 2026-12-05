@@ -412,8 +412,9 @@ ordersRouter.put('/tablet/shift-proofs/:id', needDevice, need('pos.shift'), asyn
 });
 
 ordersRouter.get('/shift-proofs/:id', need('admin'), async (req, res) => {
-  const { rows } = await pool.query<{ mime: string; image: Buffer }>('select mime, image from shift_proofs where id = $1', [parse(uuid, req.params.id)]);
-  if (!rows[0]) throw notFound();
+  const { rows } = await pool.query<{ mime: string; image: Buffer | null }>('select mime, image from shift_proofs where id = $1', [parse(uuid, req.params.id)]);
+  // Foto lama bisa sudah dihapus otomatis (masa simpan); catatannya tetap ada.
+  if (!rows[0]?.image) throw notFound();
   res.set('Content-Type', rows[0].mime).set('Cache-Control', 'private, max-age=86400').send(rows[0].image);
 });
 

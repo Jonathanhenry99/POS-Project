@@ -1718,3 +1718,36 @@ describe('penyimpanan database', () => {
     expect((await request(app).get('/api/admin/storage').set(H).expect(200)).body).toMatchObject({ limitMb: 3072, limitBytes: 3072 * 1024 * 1024 });
   });
 });
+
+describe('hapus otomatis foto lama', () => {
+  it('selfie & bukti kasir lewat masa simpan dihapus fotonya saja; catatan tetap; foto baru aman; hanya owner', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const oldAtt = randomUUID();
+    const newAtt = randomUUID();
+    await pool.query(
+      `insert into attendance (id, user_id, user_name, business_date, clocked_at, due_time, late_minutes, photo, photo_mime, source)
+       values ($1, $3, 'Kasir', '2025-01-06', '2025-01-06T02:00:00Z', '09:00', 0, '\\xffd8ffd9', 'image/jpeg', 'hp'),
+              ($2, $3, 'Kasir', current_date, now(), '09:00', 0, '\\xffd8ffd9', 'image/jpeg', 'hp')
+       on conflict do nothing`,
+      [oldAtt, newAtt, userId('kasir')],
+    );
+    const oldProof = randomUUID();
+    await pool.query(`insert into shift_proofs (id, shift_id, kind, mime, image, created_at) values ($1, $2, 'edc', 'image/jpeg', '\\xffd8ffd9', now() - interval '400 days')`, [oldProof, randomUUID()]);
+
+    await request(app).get('/api/admin/photo-retention').set(asDevice('kasir')).expect(403);
+    expect((await request(app).get('/api/admin/photo-retention').set(H).expect(200)).body).toMatchObject({ selfieMonths: 3, proofMonths: 0 });
+    await request(app).put('/api/admin/photo-retention').set(H).send({ selfieMonths: 2, proofMonths: 0 }).expect(400);
+    const r = (await request(app).put('/api/admin/photo-retention').set(H).send({ selfieMonths: 3, proofMonths: 12 }).expect(200)).body;
+    expect(r.removed.selfie).toBeGreaterThanOrEqual(1);
+    expect(r.removed.proof).toBe(1);
+    expect(r.lastRun).toEqual(expect.any(String));
+
+    const att = await pool.query('select id, photo is not null as "hasPhoto" from attendance where id = any($1)', [[oldAtt, newAtt]]);
+    expect(Object.fromEntries(att.rows.map((x) => [x.id, x.hasPhoto]))).toEqual({ [oldAtt]: false, [newAtt]: true });
+    await request(app).get(`/api/attendance/${oldAtt}/photo`).set(H).expect(404);
+    const proof = await pool.query('select image is null as gone, kind from shift_proofs where id = $1', [oldProof]);
+    expect(proof.rows[0]).toEqual({ gone: true, kind: 'edc' });
+    await request(app).get(`/api/shift-proofs/${oldProof}`).set(H).expect(404);
+    await request(app).put('/api/admin/photo-retention').set(H).send({ selfieMonths: 3, proofMonths: 0 }).expect(200);
+  });
+});

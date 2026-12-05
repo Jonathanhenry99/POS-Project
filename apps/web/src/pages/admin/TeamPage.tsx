@@ -1,4 +1,4 @@
-import { Banknote, CalendarDays, ClipboardCopy, ClipboardPaste, Clock, Copy, FileDown, FileText, Gift, ImageDown, Plus, Settings2, Share2, Trash2, Wallet } from 'lucide-react';
+import { Banknote, CalendarDays, ClipboardCopy, ClipboardPaste, Clock, Copy, FileDown, FileText, Fingerprint, Gift, ImageDown, Plus, Settings2, Share2, Trash2, Wallet } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import {
@@ -31,12 +31,16 @@ import { jpegToPdf } from '../../lib/jpeg-pdf';
 import { canvasToJpeg, renderSlip, type SlipLineView, type SlipView } from '../../lib/payslip-image';
 import { currentWeekStart, dayLabel, hours, shiftTone, useWeek, weekLabel } from '../../lib/schedule';
 import { PageHeader } from './AdminRoutes';
+import { AttendancePage } from './AttendancePage';
 import { storeTimezone, today, useApi } from './hooks';
 import { PillNav } from './PillNav';
+import { TeamToday } from './TeamToday';
 
-type Tab = 'jadwal' | 'gaji' | 'bonus' | 'slip' | 'tarif';
+type Tab = 'jadwal' | 'absensi' | 'gaji' | 'bonus' | 'slip' | 'tarif';
+// Urutan mengikuti alur kerja: jadwal -> absen masuk -> gaji -> bonus -> slip; pengaturan shift paling akhir.
 const TABS: { value: Tab; label: string; icon: typeof CalendarDays; hint: string }[] = [
   { value: 'jadwal', label: 'Jadwal', icon: CalendarDays, hint: 'Atur siapa masuk di tiap shift. Karyawan melihatnya di HP dan tablet kasir.' },
+  { value: 'absensi', label: 'Absensi', icon: Fingerprint, hint: 'Absen masuk dari tablet kasir atau HP: selfie, jam datang, dan lokasi. Gaji dibayar dari hari yang hadir.' },
   { value: 'gaji', label: 'Gaji & kasbon', icon: Wallet, hint: 'Gaji bulanan = shift masuk × tarif + lembur − kasbon + bonus.' },
   { value: 'bonus', label: 'Bonus tim', icon: Gift, hint: 'Bonus mingguan dari omset, dibagi rata per shift (Team Bonus Program 2026).' },
   { value: 'slip', label: 'Slip gaji', icon: FileText, hint: 'Buat, cetak, salin untuk WhatsApp, atau hapus slip gaji.' },
@@ -58,13 +62,16 @@ export function TeamPage() {
   const [params, setParams] = useSearchParams();
   const tab = TABS.find((t) => t.value === params.get('tab'))?.value ?? 'jadwal';
   const current = TABS.find((t) => t.value === tab)!;
+  const go = (v: Tab) => setParams({ tab: v }, { replace: true });
   const [month, setMonth] = useState(thisMonth);
   return (
     <div className="p-4">
-      <PageHeader title="Jadwal & Gaji" subtitle={current.hint} />
-      <PillNav label="Bagian tim" className="mb-4" value={tab} onChange={(v) => setParams({ tab: v }, { replace: true })} options={TABS.map(({ value, label, icon: Icon }) => ({ value, label, icon: <Icon className="size-4" /> }))} />
-      {tab !== 'jadwal' && tab !== 'tarif' && <MonthPicker value={month} onChange={setMonth} />}
+      <PageHeader title="Tim & Gaji" subtitle={current.hint} />
+      <PillNav label="Bagian tim" className="mb-4" value={tab} onChange={go} options={TABS.map(({ value, label, icon: Icon }) => ({ value, label, icon: <Icon className="size-4" /> }))} />
+      {(tab === 'jadwal' || tab === 'absensi') && <TeamToday onOpen={() => go(tab === 'jadwal' ? 'absensi' : 'jadwal')} openLabel={tab === 'jadwal' ? 'Lihat absensi' : 'Lihat jadwal'} />}
+      {tab !== 'jadwal' && tab !== 'absensi' && tab !== 'tarif' && <MonthPicker value={month} onChange={setMonth} />}
       {tab === 'jadwal' && <ScheduleTab />}
+      {tab === 'absensi' && <AttendancePage embedded />}
       {tab === 'gaji' && <PayrollTab month={month} />}
       {tab === 'bonus' && <BonusTab month={month} />}
       {tab === 'slip' && <SlipTab month={month} />}

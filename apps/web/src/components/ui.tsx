@@ -296,7 +296,7 @@ export function Segmented<T extends string>({ value, onChange, options }: { valu
           key={o.value}
           onClick={() => onChange(o.value)}
           className={cx(
-            'press h-11 flex-1 rounded-xl px-3 text-sm font-semibold',
+            'press h-11 flex-1 rounded-xl px-3 text-sm font-semibold whitespace-nowrap',
             value === o.value ? 'bg-surface text-fg shadow-card ring-1 ring-primary/40' : 'text-fg-muted hover:text-fg',
           )}
         >
