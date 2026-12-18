@@ -1,6 +1,6 @@
 import { Delete, Loader2, Trash2, X } from 'lucide-react';
 import { createPortal } from 'react-dom';
-import { useEffect, useId, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react';
 import { formatNumber, parseRupiah } from '@mourden/shared';
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
@@ -120,10 +120,20 @@ export function Modal({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose, dismissable]);
+  // Digambar di akar tema halaman (bukan langsung di body) supaya warna back office tetap berlaku, tetapi tetap di
+  // luar induk yang beranimasi (transform) sehingga tidak terkurung atau tertimpa kartu lain.
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [host, setHost] = useState<Element | null>(null);
+  useLayoutEffect(() => {
+    if (open) setHost(anchor.current?.closest('.workspace-theme') ?? document.body);
+  }, [open]);
   if (!open) return null;
   const widths = { sm: 'sm:max-w-sm', md: 'sm:max-w-lg', lg: 'sm:max-w-3xl', xl: 'sm:max-w-5xl' };
-  // Selalu digambar di lapisan teratas halaman: induk yang beranimasi (transform) tidak boleh mengurung atau menimpanya.
-  return createPortal(
+  return (
+    <>
+      <span ref={anchor} hidden />
+      {host &&
+        createPortal(
     <div
       className="animate-fade-in fixed inset-0 z-40 flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
       onPointerDown={(e) => dismissable && e.target === e.currentTarget && onClose()}
@@ -150,7 +160,9 @@ export function Modal({
         {footer && <div className="flex gap-3 border-t border-line bg-surface-2/50 px-5 py-3">{footer}</div>}
       </div>
     </div>,
-    document.body,
+          host,
+        )}
+    </>
   );
 }
 

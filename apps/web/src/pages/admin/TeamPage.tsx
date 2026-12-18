@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router';
 import {
   addDaysIso,
   feeOn,
+  shiftPay,
   importDates,
   matchName,
   monthRange,
@@ -169,9 +170,9 @@ function ScheduleTab() {
       </div>
       {custom.length > 0 && (
         <div className="animate-rise flex flex-wrap items-center gap-3 rounded-2xl border border-warning/40 bg-warning/8 px-4 py-3">
-          <Clock className="size-5 shrink-0 text-[#8a5a00]" />
-          <p className="min-w-0 flex-1 text-sm">
-            <b>{custom.length} jadwal minggu ini memakai jam khusus</b>, bukan jam shift ({[...new Set(custom.map((e) => e.userName))].slice(0, 4).join(', ')}). Jam ini dipakai untuk menghitung telat absen.
+          <Clock className="size-5 shrink-0 self-start text-[#8a5a00] sm:self-center" />
+          <p className="min-w-0 flex-1 basis-56 text-sm">
+            <b>{custom.length} jadwal minggu ini memakai jam khusus</b>, bukan jam shift ({[...new Set(custom.map((e) => e.userName))].slice(0, 4).join(', ')}). Jam ini dipakai untuk menghitung telat absen, dan jam yang lebih pendek memotong gaji per jam.
           </p>
           <Button size="sm" variant="outline" loading={busy} onClick={() => void resetTimes()}>
             Kembalikan ke jam shift
@@ -254,7 +255,7 @@ function CellEditor({ date, template, entries, staff, overtimeRate, onClose, onC
       </p>
       <ul className="flex flex-col gap-2">
         {entries.map((e) => (
-          <EntryRow key={e.id} entry={e} template={template} overtimeRate={overtimeRate} busy={busy === e.userId || busy === e.id} onSave={(status, note, patch) => void save(e.userId, status, note, patch)} onRemove={() => void remove(e.id)} />
+          <EntryRow key={e.id} entry={e} template={template} date={date} overtimeRate={overtimeRate} busy={busy === e.userId || busy === e.id} onSave={(status, note, patch) => void save(e.userId, status, note, patch)} onRemove={() => void remove(e.id)} />
         ))}
         {!entries.length && <li className="rounded-xl bg-surface-2 p-3 text-sm text-fg-muted">Belum ada yang dijadwalkan.</li>}
       </ul>
@@ -272,7 +273,7 @@ type WeekEntry = { id: string; userId: string; userName: string; status: Schedul
 type WeekWithAliases = { aliases?: Record<string, string>; overtimeRate?: number };
 type EntryPatch = { startTime?: string | null; endTime?: string | null; overtimeHours?: number; overtimeNote?: string };
 
-function EntryRow({ entry, template, overtimeRate, busy, onSave, onRemove }: { entry: WeekEntry; template: ShiftTemplate; overtimeRate: number; busy: boolean; onSave: (status: ScheduleStatus, note: string, patch?: EntryPatch) => void; onRemove: () => void }) {
+function EntryRow({ entry, template, date, overtimeRate, busy, onSave, onRemove }: { entry: WeekEntry; template: ShiftTemplate; date: string; overtimeRate: number; busy: boolean; onSave: (status: ScheduleStatus, note: string, patch?: EntryPatch) => void; onRemove: () => void }) {
   const [ot, setOt] = useState(entry.overtimeHours ? String(entry.overtimeHours).replace('.', ',') : '');
   const [otNote, setOtNote] = useState(entry.overtimeNote ?? '');
   const otHours = Math.round((parseFloat(ot.replace(',', '.')) || 0) * 4) / 4;
@@ -285,33 +286,76 @@ function EntryRow({ entry, template, overtimeRate, busy, onSave, onRemove }: { e
   const [note, setNote] = useState(entry.note);
   const [start, setStart] = useState(entry.startTime ?? template.startTime);
   const [end, setEnd] = useState(entry.endTime ?? template.endTime);
-  const saveTimes = (s: string, e: string) => onSave(entry.status, note, { startTime: s && s !== template.startTime ? s : null, endTime: e && e !== template.endTime ? e : null });
+  const saveTimes = (s: string, e: string) => {
+    const next = { startTime: s && s !== template.startTime ? s : null, endTime: e && e !== template.endTime ? e : null };
+    if (next.startTime === (entry.startTime ?? null) && next.endTime === (entry.endTime ?? null)) return;
+    onSave(entry.status, note, next);
+  };
+  const resetTimes = () => {
+    setStart(template.startTime);
+    setEnd(template.endTime);
+    saveTimes(template.startTime, template.endTime);
+  };
+  // Gaji shift ini menurut jam yang diisi: jam lebih pendek dari jam shift dipotong per jam.
+  const pay = shiftPay(template, { date, startTime: start, endTime: end });
+  const cut = pay.fullFee - pay.fee;
+  const custom = start !== template.startTime || end !== template.endTime;
+  const masuk = entry.status === 'masuk';
   return (
-    <li className={cx('flex flex-col gap-2 rounded-2xl border p-3', entry.status === 'masuk' ? 'border-line' : 'border-danger/30 bg-danger/5')}>
-      <div className="flex items-center gap-2">
+    <li className={cx('flex flex-col gap-3 rounded-2xl border p-3.5', masuk ? 'border-line bg-surface' : 'border-danger/25 bg-danger/5')}>
+      <div className="flex items-center gap-2.5">
+        <span className={cx('grid size-9 shrink-0 place-items-center rounded-xl text-xs font-extrabold', masuk ? 'bg-[var(--lime)] text-[var(--lime-ink)]' : 'bg-danger/15 text-danger')}>{entry.userName.slice(0, 2).toUpperCase()}</span>
         <span className="min-w-0 flex-1 truncate font-semibold">{entry.userName}</span>
-        <SearchSelect label={`Status ${entry.userName}`} className="max-w-40 shrink-0" value={entry.status} onChange={(s) => onSave(s, note)} options={STATUS_OPTIONS} disabled={busy} />
-        <button aria-label={`Hapus ${entry.userName} dari shift`} onClick={onRemove} disabled={busy} className="grid size-11 place-items-center rounded-xl text-fg-subtle hover:bg-danger/10 hover:text-danger">
+        <button aria-label={`Hapus ${entry.userName} dari shift`} onClick={onRemove} disabled={busy} className="press grid size-10 place-items-center rounded-xl text-fg-subtle hover:bg-danger/10 hover:text-danger disabled:opacity-40">
           <Trash2 className="size-4" />
         </button>
       </div>
-      {entry.status === 'masuk' && (
-        <div className="flex items-center gap-2 text-sm">
-          <span className="text-fg-muted">Jam</span>
-          <input type="time" aria-label={`Jam mulai ${entry.userName}`} className={cx(inputClass, 'h-10 max-w-32 shrink-0 text-sm')} value={start} onChange={(e) => setStart(e.target.value)} onBlur={() => saveTimes(start, end)} />
-          <span>–</span>
-          <input type="time" aria-label={`Jam selesai ${entry.userName}`} className={cx(inputClass, 'h-10 max-w-32 shrink-0 text-sm')} value={end} onChange={(e) => setEnd(e.target.value)} onBlur={() => saveTimes(start, end)} />
-          {(entry.startTime || entry.endTime) && <span className="text-xs text-primary">jam khusus</span>}
+      <div role="group" aria-label={`Status ${entry.userName}`} className="grid grid-cols-4 gap-1 rounded-2xl bg-surface-2 p-1">
+        {STATUS_OPTIONS.map((o) => (
+          <button
+            key={o.value}
+            aria-pressed={entry.status === o.value}
+            disabled={busy}
+            onClick={() => entry.status !== o.value && onSave(o.value, note)}
+            className={cx(
+              'press h-9 rounded-xl px-1 text-xs font-semibold whitespace-nowrap sm:text-sm',
+              entry.status === o.value ? (o.value === 'masuk' ? 'bg-surface text-fg shadow-card ring-1 ring-primary/40' : 'bg-danger text-white shadow-card') : 'text-fg-muted hover:text-fg',
+            )}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+      {masuk && (
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="w-16 shrink-0 text-fg-muted">Jam kerja</span>
+            <input type="time" aria-label={`Jam mulai ${entry.userName}`} className={cx(inputClass, 'h-10 w-auto! min-w-0 flex-1 basis-24 text-sm tabular')} value={start} onChange={(e) => setStart(e.target.value)} onBlur={() => saveTimes(start, end)} />
+            <span className="text-fg-muted">–</span>
+            <input type="time" aria-label={`Jam selesai ${entry.userName}`} className={cx(inputClass, 'h-10 w-auto! min-w-0 flex-1 basis-24 text-sm tabular')} value={end} onChange={(e) => setEnd(e.target.value)} onBlur={() => saveTimes(start, end)} />
+          </div>
+          <div className={cx('flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl px-3 py-2 text-xs', cut > 0 ? 'bg-warning/12 text-[#8a5a00]' : 'bg-surface-2 text-fg-muted')}>
+            <span className="font-semibold tabular">
+              {cut > 0 ? `${jam(pay.hours)} dari ${jam(pay.fullHours)}` : jam(pay.fullHours)} · {formatRupiah(pay.fee)}
+            </span>
+            {cut > 0 && <span className="tabular">(dipotong {formatRupiah(cut)}, {formatRupiah(Math.round(pay.fullFee / pay.fullHours))}/jam)</span>}
+            {custom && cut === 0 && <span>jam diubah, gaji tetap penuh (kelebihan jam catat sebagai lembur)</span>}
+            {custom && (
+              <button onClick={resetTimes} disabled={busy} className="ml-auto font-semibold text-primary">
+                Kembalikan ke {hours(template)}
+              </button>
+            )}
+          </div>
         </div>
       )}
-      {entry.status === 'masuk' && (
+      {masuk && (
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="text-fg-muted">Lembur</span>
+          <span className="w-16 shrink-0 text-fg-muted">Lembur</span>
           <input
             inputMode="decimal"
             aria-label={`Jam lembur ${entry.userName}`}
             placeholder="0"
-            className={cx(inputClass, 'h-10 max-w-20 shrink-0 text-right text-sm')}
+            className={cx(inputClass, 'h-10 w-20! shrink-0 text-right text-sm')}
             value={ot}
             onChange={(e) => setOt(e.target.value.replace(/[^\d,.]/g, ''))}
             onBlur={saveOvertime}
@@ -325,7 +369,7 @@ function EntryRow({ entry, template, overtimeRate, busy, onSave, onRemove }: { e
           )}
         </div>
       )}
-      {entry.status !== 'masuk' && (
+      {!masuk && (
         <input
           className={cx(inputClass, 'h-10 text-sm')}
           placeholder="Keterangan (mis. demam, acara keluarga)"
@@ -415,7 +459,7 @@ function PayrollTab({ month }: { month: string }) {
                   <div className="animate-fade-in grid gap-4 border-t border-line bg-surface-2/50 p-4 lg:grid-cols-2 xl:grid-cols-4">
                     <Breakdown title="Shift" empty="Belum ada shift masuk">
                       {groupShifts(p).map((g) => (
-                        <Line key={g.key} label={`${g.name} × ${g.count}`} hint={`@ ${formatRupiah(g.fee)}`} value={g.count * g.fee} />
+                        <Line key={g.key} label={g.label} hint={g.hint} value={g.count * g.fee} />
                       ))}
                       {(p.pending ?? []).map((a) => (
                         <p key={`p${a.date}${a.templateName}`} className="text-xs text-fg-muted">
@@ -472,15 +516,32 @@ function PayrollTab({ month }: { month: string }) {
   );
 }
 
+const jam = (h: number) => `${String(Math.round(h * 100) / 100).replace('.', ',')} jam`;
+
+/**
+ * Baris gaji shift: shift penuh dikelompokkan per jenis & tarif ("Kitchen × 9 @ Rp 70.000"); shift yang dipotong per
+ * jam (jam khusus lebih pendek) tampil sendiri-sendiri dengan tanggal dan jamnya supaya potongannya jelas.
+ */
 function groupShifts(p: PersonPayroll) {
-  const map = new Map<string, { key: string; name: string; fee: number; count: number }>();
+  const map = new Map<string, { key: string; label: string; hint: string; fee: number; count: number }>();
   for (const s of p.shifts) {
+    if (s.hours !== undefined && s.fullHours && s.fullFee) {
+      const key = `${s.templateId}|${s.date}|${s.hours}`;
+      map.set(key, {
+        key,
+        label: `${s.templateName} ${dayLabel(s.date, 'short')}`,
+        hint: `${jam(s.hours)} dari ${jam(s.fullHours)}${s.lateMinutes ? ` · telat ${s.lateMinutes} mnt` : ''} · ${formatRupiah(Math.round(s.fullFee / s.fullHours))}/jam`,
+        fee: s.fee,
+        count: 1,
+      });
+      continue;
+    }
     const key = `${s.templateId}|${s.fee}`;
-    const g = map.get(key) ?? { key, name: s.templateName, fee: s.fee, count: 0 };
+    const g = map.get(key) ?? { key, label: s.templateName, hint: `@ ${formatRupiah(s.fee)}`, fee: s.fee, count: 0 };
     g.count++;
     map.set(key, g);
   }
-  return [...map.values()];
+  return [...map.values()].map((g) => (g.hint.startsWith('@') ? { ...g, label: `${g.label} × ${g.count}` } : g));
 }
 
 function KasbonLine({ kasbon, onDeleted }: { kasbon: { id: string; date: string; amount: number; note: string }; onDeleted: () => void }) {
@@ -902,7 +963,7 @@ function slipView(slip: SlipData, logo: string): SlipView {
   const days = (list: { date: string }[]) => new Set(list.map((x) => x.date)).size;
   const missed = days(slip.absences);
   const pending = slip.pending ?? [];
-  const earnings: SlipLineView[] = groupShifts(slip).map((g) => ({ label: `${g.name} × ${g.count}`, hint: `@ ${formatRupiah(g.fee)}`, value: g.count * g.fee }));
+  const earnings: SlipLineView[] = groupShifts(slip).map((g) => ({ label: g.label, hint: g.hint, value: g.count * g.fee }));
   if (!earnings.length) earnings.push({ label: 'Gaji shift', value: 0 });
   for (const o of slip.overtime ?? []) earnings.push({ label: `Lembur ${dayLabel(o.date, 'short')}`, hint: `${String(o.hours).replace('.', ',')} jam`, value: o.amount });
   for (const b of slip.bonuses) if (b.bonus > 0 || b.disqualified) earnings.push({ label: `Bonus tim ${weekLabel(b.weekStart)}`, hint: b.disqualified ? 'tidak memenuhi syarat' : `${b.shifts} shift`, value: b.bonus });
@@ -936,7 +997,7 @@ function slipView(slip: SlipData, logo: string): SlipView {
 
 function slipText(s: SlipData): string {
   const lines = [`*Slip gaji ${s.storeName}*`, `${monthLabel(s.month)} · ${s.name}`, ''];
-  for (const g of groupShifts(s)) lines.push(`${g.name} × ${g.count} @ ${formatRupiah(g.fee)} = ${formatRupiah(g.count * g.fee)}`);
+  for (const g of groupShifts(s)) lines.push(`${g.label} ${g.hint.startsWith('@') ? g.hint : `(${g.hint})`} = ${formatRupiah(g.count * g.fee)}`);
   lines.push(`Gaji shift: ${formatRupiah(s.gross)}`);
   if (s.overtimeTotal) lines.push(`Lembur: +${formatRupiah(s.overtimeTotal)} (${(s.overtime ?? []).map((o) => `${String(o.hours).replace('.', ',')} jam`).join(', ')})`);
   if (s.bonusTotal) lines.push(`Bonus tim: +${formatRupiah(s.bonusTotal)}`);
@@ -946,6 +1007,45 @@ function slipText(s: SlipData): string {
 }
 
 // ------------------------------------------------------------------ Shift & tarif
+
+/**
+ * Aturan potong gaji per jam. Bawaan: hanya jam yang diubah owner di jadwal yang memotong gaji. Toggle (bawaan mati):
+ * telat absen ikut memotong per jam.
+ */
+function PayRulesCard({ cutLate, onSaved }: { cutLate: boolean; onSaved: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const toggle = async (v: boolean) => {
+    setBusy(true);
+    try {
+      await api('/payroll/settings', { method: 'PUT', body: { cutLate: v } });
+      toast(v ? 'Telat absen kini memotong gaji per jam' : 'Telat absen tidak lagi memotong gaji');
+      onSaved();
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="tile animate-rise flex flex-col gap-3 p-4">
+      <p className="flex items-center gap-2 font-bold">
+        <span className="size-2.5 rounded-full bg-[var(--accent)]" /> Potong gaji per jam
+      </p>
+      <div className="rounded-2xl bg-surface-2 p-3 text-sm">
+        <p className="font-semibold">Selalu berlaku</p>
+        <p className="text-fg-muted">Bila Anda mengubah jam seseorang di Jadwal jadi lebih pendek (mis. Kitchen 14:00 jadi 15:30), gajinya dipotong per jam: tarif ÷ lama shift. Contoh Rp 70.000 ÷ 7 jam = Rp 10.000/jam.</p>
+      </div>
+      <div className={cx('rounded-2xl p-3 transition-colors', cutLate ? 'bg-warning/12' : 'bg-surface-2')}>
+        <Toggle
+          checked={cutLate}
+          onChange={(v) => !busy && void toggle(v)}
+          label="Potong otomatis dari jam absen"
+          description="Telat absen ikut memotong gaji per jam, mis. jadwal 14:00, absen 15:00 = dipotong 1 jam. Bawaan mati; bila mati, telat hanya tercatat di Absensi."
+        />
+      </div>
+    </section>
+  );
+}
 
 function OvertimeRateCard({ rate, onSaved }: { rate: number; onSaved: () => void }) {
   const [value, setValue] = useState(rate);
@@ -987,7 +1087,7 @@ function OvertimeRateCard({ rate, onSaved }: { rate: number; onSaved: () => void
 
 function RatesTab() {
   const day = today();
-  const { data, error, loading, reload } = useApi<{ templates: ShiftTemplate[]; overtimeRate?: number }>(`/schedule?from=${day}&to=${day}`);
+  const { data, error, loading, reload } = useApi<{ templates: ShiftTemplate[]; overtimeRate?: number; cutLate?: boolean }>(`/schedule?from=${day}&to=${day}`);
   const [editing, setEditing] = useState<ShiftTemplate | 'new' | null>(null);
   return (
     <div className="flex flex-col gap-4">
@@ -999,6 +1099,7 @@ function RatesTab() {
       <ErrorNote>{error}</ErrorNote>
       {loading && !data && <Spinner className="mx-auto my-10" />}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {data && <PayRulesCard cutLate={!!data.cutLate} onSaved={reload} />}
         {data && <OvertimeRateCard key={data.overtimeRate} rate={data.overtimeRate ?? 10000} onSaved={reload} />}
         {data?.templates.map((t, i) => {
           const tone = shiftTone(i);

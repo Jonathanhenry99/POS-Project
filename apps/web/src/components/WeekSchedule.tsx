@@ -1,6 +1,6 @@
-import { ChevronLeft, ChevronRight, Plus } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Clock, Plus } from 'lucide-react';
 import { Link } from 'react-router';
-import { addDaysIso, SCHEDULE_STATUS_LABEL, type ScheduleEntry, type ShiftTemplate } from '@mourden/shared';
+import { addDaysIso, SCHEDULE_STATUS_LABEL, shiftHours, type ScheduleEntry, type ShiftTemplate } from '@mourden/shared';
 import { dayLabel, hours, shiftTone, weekDays, weekLabel, type WeekData } from '../lib/schedule';
 import { cx } from './ui';
 
@@ -65,12 +65,16 @@ export function WeekSchedule({ data, weekStart, onCell, compact = false, todayFi
                   className={cx('flex w-full flex-col gap-1.5 rounded-2xl p-2.5 text-left', onCell && 'press transition-shadow hover:ring-2 hover:ring-primary/30')}
                   style={{ background: isToday ? 'rgb(255 255 255 / 0.08)' : tone.bg }}
                 >
-                  <span className="flex flex-wrap items-center justify-between gap-x-2">
-                    <span className="flex items-center gap-1.5 text-xs font-bold" style={{ color: isToday ? '#fff' : tone.fg }}>
-                      <span className="size-2 rounded-full" style={{ background: tone.dot }} />
-                      {t.name}
+                  {/* Nama shift lalu jamnya di baris sendiri: seragam di semua kolom, tidak bergantung panjang nama shift. */}
+                  <span className="flex min-w-0 flex-col gap-0.5">
+                    <span className="flex min-w-0 items-center gap-1.5 text-xs font-bold" style={{ color: isToday ? '#fff' : tone.fg }}>
+                      <span className="size-2 shrink-0 rounded-full" style={{ background: tone.dot }} />
+                      <span className="truncate">{t.name}</span>
                     </span>
-                    <span className={cx('text-[11px] font-semibold whitespace-nowrap tabular', isToday ? 'text-white/70' : 'text-fg-muted')}>{hours(t)}</span>
+                    <span className={cx('flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap tabular', isToday ? 'text-white/65' : 'text-fg-muted')}>
+                      <Clock className="size-3 shrink-0" />
+                      {hours(t)}
+                    </span>
                   </span>
                   <span className="flex flex-wrap gap-1">
                     {people.map((e) => (
@@ -93,21 +97,46 @@ export function WeekSchedule({ data, weekStart, onCell, compact = false, todayFi
   );
 }
 
+const jamText = (h: number) => `${String(Math.round(h * 100) / 100).replace('.', ',')} j`;
+
+/**
+ * Satu orang di sebuah shift. Jam khusus dan lembur tampil di baris kedua yang kecil, jadi nama tidak terdesak dan
+ * chip tidak patah di kolom sempit. Jam yang lebih pendek dari shift diberi tanda "-1,5 j" (gaji dipotong per jam).
+ */
 function PersonChip({ entry, template, me, dark }: { entry: ScheduleEntry; template: ShiftTemplate; me: boolean; dark: boolean }) {
   const off = entry.status !== 'masuk';
+  const custom = !off && !!(entry.startTime || entry.endTime);
+  const start = entry.startTime || template.startTime;
+  const end = entry.endTime || template.endTime;
+  const short = custom ? shiftHours(template.startTime, template.endTime) - Math.min(shiftHours(template.startTime, template.endTime), shiftHours(start, end)) : 0;
+  const overtime = !off && !!entry.overtimeHours;
+  const second = custom || overtime;
   return (
     <span
-      title={off ? `${SCHEDULE_STATUS_LABEL[entry.status]}${entry.note ? `: ${entry.note}` : ''}` : undefined}
+      title={off ? `${SCHEDULE_STATUS_LABEL[entry.status]}${entry.note ? `: ${entry.note}` : ''}` : custom ? `Jam khusus ${start}–${end}` : undefined}
       className={cx(
-        'inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold',
+        'inline-flex max-w-full flex-col px-2.5 py-1 text-xs leading-tight font-semibold',
+        second ? 'rounded-xl' : 'rounded-full',
         me ? 'bg-[var(--lime)] text-[var(--lime-ink)] ring-2 ring-[var(--lime-strong)]' : dark ? 'bg-white/15 text-white' : 'bg-white text-fg',
       )}
     >
-      <span className={cx(off && 'line-through opacity-60')}>{entry.userName}</span>
-      {me && <span>(saya)</span>}
-      {(entry.startTime || entry.endTime) && <span className="font-normal opacity-75 tabular">{entry.startTime ?? template.startTime}–{entry.endTime ?? template.endTime}</span>}
-      {!!entry.overtimeHours && entry.status === 'masuk' && <span className="rounded-full bg-[var(--violet)] px-1.5 py-px text-[10px] font-bold text-white">+{String(entry.overtimeHours).replace('.', ',')}j lembur</span>}
-      {off && <span className="rounded-full bg-danger px-1.5 py-px text-[10px] font-bold text-white">{SCHEDULE_STATUS_LABEL[entry.status]}</span>}
+      <span className="flex items-center gap-1 whitespace-nowrap">
+        <span className={cx('truncate', off && 'line-through opacity-60')}>{entry.userName}</span>
+        {me && <span>(saya)</span>}
+        {off && <span className="rounded-full bg-danger px-1.5 py-px text-[10px] font-bold text-white">{SCHEDULE_STATUS_LABEL[entry.status]}</span>}
+      </span>
+      {second && (
+        <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] font-medium whitespace-nowrap tabular">
+          {custom && (
+            <span className="flex items-center gap-0.5 opacity-80">
+              <Clock className="size-2.5" />
+              {start}–{end}
+            </span>
+          )}
+          {short > 0 && <span className={cx('rounded-full px-1 font-bold', dark ? 'bg-amber-300/25 text-amber-200' : 'bg-warning/15 text-[#8a5a00]')}>−{jamText(short)}</span>}
+          {overtime && <span className="rounded-full bg-[var(--violet)] px-1.5 font-bold text-white">+{jamText(entry.overtimeHours!)} lembur</span>}
+        </span>
+      )}
     </span>
   );
 }

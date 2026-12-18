@@ -131,9 +131,13 @@ export async function scheduleToday(db: Db, date: string) {
   return rows;
 }
 
-async function payrollSettings(db: Db = pool): Promise<{ bonusTiers: BonusTier[]; overtimeRate: number }> {
-  const { rows } = await db.query<{ value: { bonusTiers?: BonusTier[]; overtimeRate?: number } }>("select value from settings where key = 'payroll'");
-  return { bonusTiers: rows[0]?.value?.bonusTiers ?? DEFAULT_BONUS_TIERS, overtimeRate: rows[0]?.value?.overtimeRate ?? DEFAULT_OVERTIME_RATE };
+/**
+ * Aturan gaji. `cutLate` (bawaan mati): telat absen ikut memotong gaji shift per jam. Tanpa itu, gaji hanya
+ * dipotong bila owner sendiri mengubah jam seseorang di jadwal.
+ */
+async function payrollSettings(db: Db = pool): Promise<{ bonusTiers: BonusTier[]; overtimeRate: number; cutLate: boolean }> {
+  const { rows } = await db.query<{ value: { bonusTiers?: BonusTier[]; overtimeRate?: number; cutLate?: boolean } }>("select value from settings where key = 'payroll'");
+  return { bonusTiers: rows[0]?.value?.bonusTiers ?? DEFAULT_BONUS_TIERS, overtimeRate: rows[0]?.value?.overtimeRate ?? DEFAULT_OVERTIME_RATE, cutLate: rows[0]?.value?.cutLate ?? false };
 }
 
 /** Penjualan bersih (setelah diskon, tanpa service & pajak), sama dengan "Penjualan Bersih" di dashboard. */
@@ -170,11 +174,34 @@ export async function computeMonth(db: Db, month: string) {
         (await db.query<{ k: string }>(`select to_char(business_date, 'YYYY-MM-DD') || '|' || user_id as k from attendance where business_date between $1 and $2`, [rangeFrom, to])).rows.map((r) => r.k),
       )
     : new Set<string>();
-  const today = businessDate(new Date().toISOString(), await getTimezone(db));
-  const paid = applyAttendance(
-    entries.filter((e) => !owners.has(e.userId)),
-    { countFrom, today, attended },
-  );
+  const tz = await getTimezone(db);
+  const today = businessDate(new Date().toISOString(), tz);
+  const staffEntries = entries.filter((e) => !owners.has(e.userId));
+  // Potong gaji karena telat (bila diaktifkan owner): telat dihitung ulang dari jam absen terhadap jam mulai shift
+  // pertama orang itu hari itu (termasuk jam khusus yang diatur owner), jadi tidak terpotong dua kali.
+  const attendanceCfg = (await getSettings(db)).attendance;
+  if (settings.cutLate && attendanceCfg?.enabled) {
+    const grace = attendanceCfg.graceMinutes ?? 0;
+    const { rows: clocks } = await db.query<{ userId: string; date: string; clockedAt: Date }>(
+      `select user_id as "userId", to_char(business_date, 'YYYY-MM-DD') as date, clocked_at as "clockedAt" from attendance where business_date between $1 and $2`,
+      [rangeFrom, to],
+    );
+    const clockOf = new Map(clocks.map((c) => [`${c.date}|${c.userId}`, c.clockedAt.toISOString()]));
+    const tplOf = new Map(templates.map((t) => [t.id, t]));
+    const startOf = (e: ScheduleEntry) => e.startTime || tplOf.get(e.templateId)?.startTime || '00:00';
+    const first = new Map<string, ScheduleEntry>();
+    for (const e of staffEntries) {
+      if (e.status !== 'masuk') continue;
+      const k = `${e.date}|${e.userId}`;
+      const cur = first.get(k);
+      if (!cur || startOf(e) < startOf(cur)) first.set(k, e);
+    }
+    for (const [k, e] of first) {
+      const at = clockOf.get(k);
+      if (at) e.lateMinutes = lateMinutes(at, tz, { startTime: startOf(e), graceMinutes: grace });
+    }
+  }
+  const paid = applyAttendance(staffEntries, { countFrom, today, attended });
   const stored = new Map(weekRows.rows.map((w) => [w.weekStart, w]));
   const weeks = await Promise.all(
     weekStarts.map(async (weekStart) => {
@@ -184,7 +211,7 @@ export async function computeMonth(db: Db, month: string) {
     }),
   );
   const people = computePayroll({ month, users: users.rows.filter((u) => !owners.has(u.id)), templates, entries: paid, kasbon: kasbonRows.rows, weeks });
-  return { month, templates, weeks, people, bonusTiers: settings.bonusTiers, overtimeRate: settings.overtimeRate };
+  return { month, templates, weeks, people, bonusTiers: settings.bonusTiers, overtimeRate: settings.overtimeRate, cutLate: settings.cutLate };
 }
 
 // ---------------------------------------------------------------- jadwal (semua karyawan boleh melihat)
@@ -204,7 +231,7 @@ teamRouter.get('/schedule', async (req, res) => {
     templates: admin ? templates : templates.filter((t) => t.active || entries.some((e) => e.templateId === t.id)).map(({ rates: _, ...t }) => ({ ...t, rates: [] })),
     // Karyawan tidak melihat tarif maupun lembur orang lain.
     entries: admin ? entries : entries.map(({ overtimeHours: _h, overtimeRate: _r, overtimeNote: _n, ...e }) => ({ ...e, note: e.status === 'masuk' ? '' : e.note })),
-    ...(admin ? { overtimeRate: (await payrollSettings()).overtimeRate } : {}),
+    ...(admin ? await payrollSettings().then((p) => ({ overtimeRate: p.overtimeRate, cutLate: p.cutLate })) : {}),
     me: req.auth.user?.id ?? null,
   });
 });
@@ -427,9 +454,9 @@ teamRouter.put('/bonus-weeks/:weekStart', need('admin'), async (req, res) => {
 });
 
 teamRouter.put('/payroll/settings', need('admin'), async (req, res) => {
-  const b = parse(z.object({ bonusTiers: z.array(z.object({ min: money, bonus: money })).max(20), overtimeRate: money }).partial(), req.body);
+  const b = parse(z.object({ bonusTiers: z.array(z.object({ min: money, bonus: money })).max(20), overtimeRate: money, cutLate: z.boolean() }).partial(), req.body);
   const cur = await payrollSettings();
-  const next = { bonusTiers: [...(b.bonusTiers ?? cur.bonusTiers)].sort((x, y) => x.min - y.min), overtimeRate: b.overtimeRate ?? cur.overtimeRate };
+  const next = { bonusTiers: [...(b.bonusTiers ?? cur.bonusTiers)].sort((x, y) => x.min - y.min), overtimeRate: b.overtimeRate ?? cur.overtimeRate, cutLate: b.cutLate ?? cur.cutLate };
   await pool.query(`insert into settings (key, value) values ('payroll', $1) on conflict (key) do update set value = excluded.value, updated_at = now()`, [JSON.stringify(next)]);
   await audit(pool, req.auth.user!.id, 'update', 'payroll-settings', null, b);
   res.json(next);

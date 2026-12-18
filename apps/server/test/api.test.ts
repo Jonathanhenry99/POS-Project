@@ -1751,3 +1751,35 @@ describe('hapus otomatis foto lama', () => {
     await request(app).put('/api/admin/photo-retention').set(H).send({ selfieMonths: 3, proofMonths: 0 }).expect(200);
   });
 });
+
+describe('gaji per jam: jam khusus & potong karena telat', () => {
+  it('jam khusus lebih pendek selalu memotong per jam; telat absen hanya memotong bila owner menyalakan toggle', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    await request(app).put('/api/settings').set(H).send({ attendance: { enabled: true, startTime: '09:00', graceMinutes: 0, storeLat: null, storeLng: null, countFrom: '2026-08-01' } }).expect(200);
+    const sched = (await request(app).get('/api/schedule?from=2026-08-10&to=2026-08-10').set(H).expect(200)).body;
+    expect(sched.cutLate).toBe(false);
+    const shift1 = sched.templates.find((t: { name: string }) => t.name === 'Shift 1');
+    const put = (date: string, extra: Record<string, unknown> = {}) => request(app).put('/api/schedule/entries').set(H).send({ date, templateId: shift1.id, userId: userId('barista'), ...extra }).expect(200);
+    await put('2026-08-10');
+    await put('2026-08-11', { startTime: '10:30', endTime: null });
+    // Absen: 10 Agt datang 10:00 WIB (telat 60 menit dari 09:00); 11 Agt datang 10:30 WIB (tepat untuk jam khususnya).
+    for (const [date, at] of [['2026-08-10', '2026-08-10T03:00:00Z'], ['2026-08-11', '2026-08-11T03:30:00Z']]) {
+      await pool.query(`insert into attendance (id, user_id, user_name, business_date, clocked_at, due_time, late_minutes, source) values ($1, $2, 'Barista', $3, $4, '09:00', 0, 'hp') on conflict do nothing`, [randomUUID(), userId('barista'), date, at]);
+    }
+    const line = async (date: string) => (await request(app).get('/api/payroll?month=2026-08').set(H).expect(200)).body.people.find((p: { userId: string }) => p.userId === userId('barista')).shifts.find((s: { date: string }) => s.date === date);
+    const full = (await line('2026-08-10')).fee;
+    const hours = Number(shift1.endTime.slice(0, 2)) - Number(shift1.startTime.slice(0, 2));
+    // Toggle mati (bawaan): telat tidak memotong; jam khusus 10:30 memotong 1,5 jam.
+    expect((await line('2026-08-10')).hours).toBeUndefined();
+    expect(await line('2026-08-11')).toMatchObject({ fee: Math.round((full * (hours - 1.5)) / hours / 100) * 100, hours: hours - 1.5, fullHours: hours });
+
+    await request(app).put('/api/payroll/settings').set(H).send({ cutLate: true }).expect(200);
+    expect(await line('2026-08-10')).toMatchObject({ fee: Math.round((full * (hours - 1)) / hours / 100) * 100, hours: hours - 1, lateMinutes: 60 });
+    // Datang tepat di jam khususnya: tidak dipotong dua kali.
+    expect(await line('2026-08-11')).toMatchObject({ fee: Math.round((full * (hours - 1.5)) / hours / 100) * 100 });
+    expect((await line('2026-08-11')).lateMinutes).toBeUndefined();
+
+    await request(app).put('/api/payroll/settings').set(H).send({ cutLate: false }).expect(200);
+    await request(app).put('/api/settings').set(H).send({ attendance: { enabled: false, countFrom: null } }).expect(200);
+  });
+});

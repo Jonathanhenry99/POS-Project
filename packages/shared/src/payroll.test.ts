@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { applyAttendance, bonusWeeksOfMonth, computePayroll, computeWeekBonus, DEFAULT_BONUS_TIERS, feeOn, teamBonus, weekStartOf, type ScheduleEntry, type ShiftTemplate } from './payroll';
+import { applyAttendance, bonusWeeksOfMonth, computePayroll, shiftPay, computeWeekBonus, DEFAULT_BONUS_TIERS, feeOn, teamBonus, weekStartOf, type ScheduleEntry, type ShiftTemplate } from './payroll';
 
 const shift1: ShiftTemplate = { id: 's1', name: 'Shift 1', startTime: '09:00', endTime: '16:00', role: 'barista', sort: 0, active: true, rates: [{ fee: 75000, effectiveFrom: '2026-01-01' }, { fee: 80000, effectiveFrom: '2026-11-16' }] };
 const kitchen: ShiftTemplate = { id: 'k', name: 'Kitchen', startTime: '14:00', endTime: '21:00', role: 'kitchen', sort: 2, active: true, rates: [{ fee: 70000, effectiveFrom: '2026-01-01' }] };
@@ -110,3 +110,32 @@ it('gaji = absensi: dua shift sehari dihitung 2 shift tapi 1 hari; sakit di hari
   expect(p.absences.map((a) => [a.date, a.status])).toEqual([['2026-11-02', 'sakit'], ['2026-11-02', 'sakit']]);
   expect(p.gross).toBe(145000);
 });
+
+it('jam khusus lebih pendek: gaji shift dipotong per jam dari tarif & lama shift; lebih panjang tidak menambah', () => {
+  const kitchen: ShiftTemplate = { id: 'k', name: 'Kitchen', startTime: '14:00', endTime: '21:00', role: 'kitchen', sort: 0, active: true, rates: [{ fee: 70000, effectiveFrom: '2026-01-01' }] };
+  expect(shiftPay(kitchen, { date: '2026-12-10' })).toEqual({ fee: 70000, fullFee: 70000, hours: 7, fullHours: 7 });
+  expect(shiftPay(kitchen, { date: '2026-12-10', startTime: '15:30' })).toEqual({ fee: 55000, fullFee: 70000, hours: 5.5, fullHours: 7 });
+  expect(shiftPay(kitchen, { date: '2026-12-10', startTime: '14:00', endTime: '20:15' }).fee).toBe(62500);
+  expect(shiftPay(kitchen, { date: '2026-12-10', startTime: '13:00', endTime: '21:00' }).fee).toBe(70000);
+  const night: ShiftTemplate = { ...kitchen, startTime: '18:00', endTime: '02:00', rates: [{ fee: 80000, effectiveFrom: '2026-01-01' }] };
+  expect(shiftPay(night, { date: '2026-12-10', startTime: '20:00' })).toMatchObject({ fee: 60000, hours: 6, fullHours: 8 });
+  // Tarif tidak bulat per jam dibulatkan ke Rp 100: Rp 75.000 x 5,5 / 7 = 58.928,6 -> 58.900.
+  expect(shiftPay({ ...kitchen, startTime: '15:00', endTime: '22:00', rates: [{ fee: 75000, effectiveFrom: '2026-01-01' }] }, { date: '2026-12-10', endTime: '20:30' }).fee).toBe(58900);
+
+  const e = (date: string, startTime: string | null = null): ScheduleEntry => ({ id: date, date, templateId: 'k', userId: 'b', userName: 'Bila', status: 'masuk', note: '', startTime });
+  const [p] = computePayroll({ month: '2026-12', users: [{ id: 'b', name: 'Bila', role: 'kitchen' }], templates: [kitchen], entries: [e('2026-12-01'), e('2026-12-02', '15:30')], kasbon: [], weeks: [] });
+  expect(p.gross).toBe(125000);
+  expect(p.shifts[1]).toMatchObject({ fee: 55000, hours: 5.5, fullHours: 7, fullFee: 70000 });
+  expect(p.shifts[0].hours).toBeUndefined();
+});
+
+it('potong karena telat (bila diaktifkan): menit telat mengurangi jam; digabung dengan jam khusus', () => {
+  const kitchen: ShiftTemplate = { id: 'k', name: 'Kitchen', startTime: '14:00', endTime: '21:00', role: 'kitchen', sort: 0, active: true, rates: [{ fee: 70000, effectiveFrom: '2026-01-01' }] };
+  expect(shiftPay(kitchen, { date: '2026-12-10', lateMinutes: 60 })).toMatchObject({ fee: 60000, hours: 6 });
+  expect(shiftPay(kitchen, { date: '2026-12-10', lateMinutes: 0 }).fee).toBe(70000);
+  // Jam khusus 15:30 dan telat 30 menit dari 15:30: 5 jam -> Rp 50.000.
+  expect(shiftPay(kitchen, { date: '2026-12-10', startTime: '15:30', lateMinutes: 30 })).toMatchObject({ fee: 50000, hours: 5 });
+  // Jam lebih panjang tidak menambah, telat tetap memotong dari jam shift normal.
+  expect(shiftPay(kitchen, { date: '2026-12-10', startTime: '13:00', lateMinutes: 60 }).fee).toBe(60000);
+});
+

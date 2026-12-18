@@ -35,6 +35,8 @@ export interface ScheduleEntry {
   overtimeNote?: string;
   /** Hari ini/mendatang dan belum ada absen: belum dinilai, belum dibayar (lihat applyAttendance). */
   pending?: boolean;
+  /** Menit telat dari absen yang memotong gaji shift ini (hanya bila owner menyalakan "potong gaji karena telat"). */
+  lateMinutes?: number;
 }
 export interface Kasbon {
   id: string;
@@ -112,6 +114,39 @@ export function feeOn(template: Pick<ShiftTemplate, 'rates'> | undefined, date: 
   return rate?.fee ?? 0;
 }
 
+const toMin = (clock: string) => {
+  const m = /^(\d{1,2}):(\d{2})/.exec(clock);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : 0;
+};
+
+/** Lama shift dalam jam (shift yang melewati tengah malam ikut dihitung). */
+export function shiftHours(start: string, end: string): number {
+  let min = toMin(end) - toMin(start);
+  if (min <= 0) min += 24 * 60;
+  return min / 60;
+}
+
+/**
+ * Gaji satu shift. Bila owner mengisi jam khusus yang lebih pendek dari jam shift (mis. datang 15:30 padahal
+ * Kitchen 14:00-21:00), gaji dipotong per jam: tarif / lama shift x jam yang dijalani. Contoh: Rp 70.000 / 7 jam =
+ * Rp 10.000 per jam; 15:30-21:00 = 5,5 jam -> Rp 55.000 (dibulatkan ke Rp 100). Jam yang lebih panjang tidak menambah gaji shift
+ * (kelebihan jam dicatat sebagai lembur).
+ */
+export function shiftPay(
+  template: Pick<ShiftTemplate, 'rates' | 'startTime' | 'endTime'> | undefined,
+  entry: { date: string; startTime?: string | null; endTime?: string | null; lateMinutes?: number },
+): { fee: number; fullFee: number; hours: number; fullHours: number } {
+  const fullFee = feeOn(template, entry.date);
+  if (!template) return { fee: fullFee, fullFee, hours: 0, fullHours: 0 };
+  const fullHours = shiftHours(template.startTime, template.endTime);
+  const planned = Math.min(fullHours, shiftHours(entry.startTime || template.startTime, entry.endTime || template.endTime));
+  // Telat dari absen (bila diaktifkan owner) mengurangi jam yang dijalani.
+  const hours = Math.max(0, planned - Math.max(0, entry.lateMinutes ?? 0) / 60);
+  if (!(hours < fullHours) || fullHours <= 0) return { fee: fullFee, fullFee, hours: fullHours, fullHours };
+  // Dibulatkan ke Rp 100 terdekat supaya mudah dibayar (mis. Rp 75.000 / 7 jam tidak bulat per jam).
+  return { fee: Math.round((fullFee * hours) / fullHours / 100) * 100, fullFee, hours, fullHours };
+}
+
 export interface WeekBonus {
   weekStart: string;
   weekEnd: string;
@@ -142,6 +177,12 @@ export interface PayrollLine {
   templateId: string;
   templateName: string;
   fee: number;
+  /** Diisi bila gaji shift dipotong per jam (jam khusus lebih pendek dari jam shift). */
+  hours?: number;
+  fullHours?: number;
+  fullFee?: number;
+  /** Menit telat dari absen yang ikut memotong (bila potong gaji karena telat aktif). */
+  lateMinutes?: number;
 }
 export interface PersonPayroll {
   userId: string;
@@ -215,7 +256,13 @@ export function computePayroll(input: {
     .filter((u) => ids.has(u.id))
     .map((u) => {
       const mine = inMonth.filter((e) => e.userId === u.id).sort((a, b) => a.date.localeCompare(b.date) || (tpl.get(a.templateId)?.sort ?? 0) - (tpl.get(b.templateId)?.sort ?? 0));
-      const shifts = mine.filter((e) => e.status === 'masuk' && !e.pending).map((e) => ({ date: e.date, templateId: e.templateId, templateName: tpl.get(e.templateId)?.name ?? 'Shift', fee: feeOn(tpl.get(e.templateId), e.date) }));
+      const shifts: PayrollLine[] = mine
+        .filter((e) => e.status === 'masuk' && !e.pending)
+        .map((e) => {
+          const pay = shiftPay(tpl.get(e.templateId), e);
+          const line: PayrollLine = { date: e.date, templateId: e.templateId, templateName: tpl.get(e.templateId)?.name ?? 'Shift', fee: pay.fee };
+          return pay.fee < pay.fullFee ? { ...line, hours: pay.hours, fullHours: pay.fullHours, fullFee: pay.fullFee, ...(e.lateMinutes ? { lateMinutes: e.lateMinutes } : {}) } : line;
+        });
       const pending = mine.filter((e) => e.status === 'masuk' && e.pending).map((e) => ({ date: e.date, templateName: tpl.get(e.templateId)?.name ?? 'Shift' }));
       const absences = mine.filter((e) => e.status !== 'masuk').map((e) => ({ date: e.date, templateName: tpl.get(e.templateId)?.name ?? 'Shift', status: e.status, note: e.note }));
       const kasbon = input.kasbon.filter((k) => k.userId === u.id && k.date >= from && k.date <= to).sort((a, b) => a.date.localeCompare(b.date));
