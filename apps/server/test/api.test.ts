@@ -1876,3 +1876,32 @@ describe('bahan racikan (base) & wajib opname', () => {
     await request(app).put(`/api/opname/${randomUUID()}`).set(H).send({ station: 'kitchen', items: [{ ingredientId: wajib, countedQty: 900 }, ...others] }).expect(201);
   });
 });
+
+describe('pemeriksaan resep', () => {
+  it('menandai stok terpotong dua kali (base + penyusunnya), bahan tanpa harga, dan bahan nonaktif di resep', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const ing = async (name: string, costPerUnit: number) => (await request(app).post('/api/ingredients').set(H).send({ name, unit: 'ml', station: 'bar', minStock: 0, costPerUnit }).expect(201)).body.id as string;
+    const susu = await ing('Susu Cek Resep', 10);
+    const gratis = await ing('Sirup Tanpa Harga Cek', 0);
+    const lama = await ing('Sirup Lama Cek', 5);
+    const base = (await request(app).post('/api/bases').set(H).send({ name: 'Base Cek Resep', unit: 'ml', station: 'bar', batchYield: 1000, components: [{ ingredientId: susu, qty: 800 }, { ingredientId: gratis, qty: 50 }] }).expect(201)).body.id;
+    const cat = (await request(app).get('/api/admin/catalog').set(H)).body.categories[0];
+    const menu = (await request(app).post('/api/products').set(H).send({ categoryId: cat.id, name: 'Menu Cek Dobel', price: 20000 }).expect(201)).body.id;
+    await request(app).put(`/api/recipes/${menu}`).set(H).send({ lines: [{ optionId: null, ingredientId: base, qty: 160 }, { optionId: null, ingredientId: susu, qty: 50 }, { optionId: null, ingredientId: lama, qty: 10 }] }).expect(200);
+    await request(app).patch(`/api/ingredients/${lama}`).set(H).send({ active: false }).expect(200);
+
+    await request(app).get('/api/recipes/check').set(asDevice('kasir')).expect(403);
+    const c = (await request(app).get('/api/recipes/check').set(H).expect(200)).body;
+    expect(c.doubleDeduction).toContainEqual({ productId: menu, product: 'Menu Cek Dobel', base: 'Base Cek Resep', ingredients: ['Susu Cek Resep'] });
+    expect(c.baseZeroCost).toContainEqual({ base: 'Base Cek Resep', ingredients: ['Sirup Tanpa Harga Cek'] });
+    expect(c.inactiveUsed.map((x: { name: string }) => x.name)).toContain('Sirup Lama Cek');
+
+    // Resep dibetulkan: hanya base + harga diisi -> menu itu tidak lagi ditandai.
+    await request(app).put(`/api/recipes/${menu}`).set(H).send({ lines: [{ optionId: null, ingredientId: base, qty: 160 }] }).expect(200);
+    await request(app).patch(`/api/ingredients/${gratis}`).set(H).send({ costPerUnit: 20 }).expect(200);
+    const after = (await request(app).get('/api/recipes/check').set(H).expect(200)).body;
+    expect(after.doubleDeduction.some((d: { productId: string }) => d.productId === menu)).toBe(false);
+    expect(after.baseZeroCost.some((d: { base: string }) => d.base === 'Base Cek Resep')).toBe(false);
+    expect(after.inactiveUsed.some((d: { name: string }) => d.name === 'Sirup Lama Cek')).toBe(false);
+  });
+});

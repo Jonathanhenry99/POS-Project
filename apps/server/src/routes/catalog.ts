@@ -268,6 +268,61 @@ catalogRouter.get('/recipes', need('admin'), async (_req, res) => {
   );
 });
 
+/**
+ * Pemeriksaan resep untuk owner (data asli, tanpa perlu membuka satu per satu):
+ * - doubleDeduction: menu memakai bahan racikan DAN bahan penyusunnya di bagian resep yang sama -> stok terpotong dua kali;
+ * - zeroCost: bahan di resep yang harganya masih 0 -> HPP kurang;
+ * - inactiveUsed: bahan nonaktif/terhapus yang masih dipakai resep menu aktif -> stoknya tetap terpotong diam-diam;
+ * - baseZeroCost: bahan racikan yang penyusunnya belum punya harga.
+ */
+catalogRouter.get('/recipes/check', need('admin'), async (_req, res) => {
+  const [double, zero, inactive, baseZero] = await Promise.all([
+    pool.query<{ productId: string; product: string; base: string; ingredient: string }>(
+      `select distinct p.id as "productId", p.name as product, b.name as base, i.name as ingredient
+       from products p
+       join recipe_items rb on rb.product_id = p.id
+       join ingredients b on b.id = rb.ingredient_id and b.kind = 'base'
+       join ingredient_components bc on bc.base_id = b.id
+       join recipe_items rr on rr.product_id = p.id and rr.ingredient_id = bc.ingredient_id and rr.option_id is not distinct from rb.option_id
+       join ingredients i on i.id = rr.ingredient_id
+       where p.deleted_at is null and p.active
+       order by product, base, ingredient`,
+    ),
+    pool.query<{ id: string; name: string; unit: string; menus: number; examples: string[] }>(
+      `select i.id, i.name, i.unit, count(distinct p.id)::int as menus, (array_agg(distinct p.name order by p.name))[1:3] as examples
+       from recipe_items ri join products p on p.id = ri.product_id join ingredients i on i.id = ri.ingredient_id
+       where p.deleted_at is null and p.active and i.cost_per_unit <= 0
+       group by i.id order by menus desc, i.name`,
+    ),
+    pool.query<{ id: string; name: string; menus: number; examples: string[] }>(
+      `select i.id, i.name, count(distinct p.id)::int as menus, (array_agg(distinct p.name order by p.name))[1:3] as examples
+       from recipe_items ri join products p on p.id = ri.product_id join ingredients i on i.id = ri.ingredient_id
+       where p.deleted_at is null and p.active and (not i.active or i.deleted_at is not null)
+       group by i.id order by i.name`,
+    ),
+    pool.query<{ base: string; ingredient: string }>(
+      `select b.name as base, i.name as ingredient from ingredient_components bc
+       join ingredients b on b.id = bc.base_id join ingredients i on i.id = bc.ingredient_id
+       where b.kind = 'base' and b.deleted_at is null and i.cost_per_unit <= 0 order by b.name, i.name`,
+    ),
+  ]);
+  const doubles = new Map<string, { productId: string; product: string; base: string; ingredients: string[] }>();
+  for (const r of double.rows) {
+    const k = `${r.productId}|${r.base}`;
+    const cur = doubles.get(k) ?? { productId: r.productId, product: r.product, base: r.base, ingredients: [] };
+    cur.ingredients.push(r.ingredient);
+    doubles.set(k, cur);
+  }
+  const bases = new Map<string, string[]>();
+  for (const r of baseZero.rows) bases.set(r.base, [...(bases.get(r.base) ?? []), r.ingredient]);
+  res.json({
+    doubleDeduction: [...doubles.values()],
+    zeroCost: zero.rows,
+    inactiveUsed: inactive.rows,
+    baseZeroCost: [...bases].map(([base, ingredients]) => ({ base, ingredients })),
+  });
+});
+
 catalogRouter.get('/recipes/:productId', need('admin'), async (req, res) => {
   const { rows } = await pool.query(
     `select ri.id, ri.option_id as "optionId", ri.ingredient_id as "ingredientId", ri.qty,

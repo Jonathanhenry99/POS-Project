@@ -1,4 +1,4 @@
-import { Pencil, Plus, Trash2 } from 'lucide-react';
+import { CircleCheck, Pencil, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { formatNumber, formatRupiah, STATION_LABEL, type Catalog, type Ingredient } from '@mourden/shared';
 import { toast } from '../../components/feedback';
@@ -33,6 +33,7 @@ export function RecipesPage() {
   const catalog = useApi<Catalog>('/admin/catalog');
   const ingredients = useApi<Ingredient[]>('/ingredients?all=1');
   const [editing, setEditing] = useState<RecipeSummary | null>(null);
+  const check = useApi<RecipeCheck>('/recipes/check');
   const [cat, setCat] = useState('all');
   const [status, setStatus] = useState<RecipeStatus>('all');
   const [search, setSearch] = useState('');
@@ -75,6 +76,8 @@ export function RecipesPage() {
               ))}
             </div>
           </section>
+
+          {check.data && <RecipeCheckCard check={check.data} missing={(data ?? []).filter((r) => !r.lineCount)} onOpen={(id) => setEditing((data ?? []).find((r) => r.productId === id) ?? null)} onShowMissing={() => setStatus('missing')} />}
 
           <div className="mb-3 flex">
             <SearchBox value={search} onChange={setSearch} label="Cari menu" placeholder="Cari nama menu..." className="max-w-md" />
@@ -140,7 +143,7 @@ export function RecipesPage() {
         </>
       )}
       {editing && catalog.data && ingredients.data && (
-        <RecipeEditor summary={editing} catalog={catalog.data} ingredients={ingredients.data.filter((i) => i.active)} onClose={() => setEditing(null)} onSaved={reload} />
+        <RecipeEditor summary={editing} catalog={catalog.data} ingredients={ingredients.data.filter((i) => i.active)} onClose={() => setEditing(null)} onSaved={() => { reload(); check.reload(); }} />
       )}
     </div>
   );
@@ -294,3 +297,110 @@ function RecipeEditor({
     </Modal>
   );
 }
+
+interface RecipeCheck {
+  doubleDeduction: { productId: string; product: string; base: string; ingredients: string[] }[];
+  zeroCost: { id: string; name: string; unit: string; menus: number; examples: string[] }[];
+  inactiveUsed: { id: string; name: string; menus: number; examples: string[] }[];
+  baseZeroCost: { base: string; ingredients: string[] }[];
+}
+
+/**
+ * Pemeriksaan otomatis atas data resep: stok yang terpotong dua kali (base + bahan penyusunnya di resep yang sama),
+ * bahan tanpa harga (HPP kurang), bahan nonaktif yang masih dipakai, dan menu yang belum punya resep.
+ */
+function RecipeCheckCard({ check, missing, onOpen, onShowMissing }: { check: RecipeCheck; missing: RecipeSummary[]; onOpen: (productId: string) => void; onShowMissing: () => void }) {
+  const issues = check.doubleDeduction.length + check.zeroCost.length + check.inactiveUsed.length + check.baseZeroCost.length;
+  if (!issues) {
+    return (
+      <section className="animate-rise mb-4 flex flex-wrap items-center gap-3 rounded-3xl border border-success/30 bg-success/8 p-4">
+        <CircleCheck className="size-6 shrink-0 text-success" />
+        <div className="min-w-0 flex-1 basis-64">
+          <p className="font-bold">Pemeriksaan resep: aman</p>
+          <p className="text-sm text-fg-muted">
+            Tidak ada stok yang terpotong dua kali, semua bahan di resep sudah punya harga, dan tidak ada bahan nonaktif yang masih dipakai.
+            {missing.length > 0 && ` ${missing.length} menu belum punya resep (stoknya tidak terpotong).`}
+          </p>
+        </div>
+        {missing.length > 0 && (
+          <Button size="sm" variant="outline" onClick={onShowMissing}>
+            Lihat yang belum
+          </Button>
+        )}
+      </section>
+    );
+  }
+  const Row = ({ children, action }: { children: React.ReactNode; action?: React.ReactNode }) => (
+    <li className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-2xl bg-surface px-3 py-2.5 text-sm">
+      <span className="min-w-0 flex-1 basis-56">{children}</span>
+      {action}
+    </li>
+  );
+  return (
+    <section className="animate-rise mb-4 rounded-3xl border border-warning/40 bg-warning/8 p-4">
+      <p className="flex items-center gap-2 font-bold">
+        <ShieldAlert className="size-5 text-[#8a5a00]" /> Pemeriksaan resep: {issues} hal perlu dicek
+      </p>
+      <div className="mt-3 flex flex-col gap-4">
+        {check.doubleDeduction.length > 0 && (
+          <div>
+            <p className="mb-1.5 text-xs font-bold tracking-wide text-fg-muted uppercase">Stok terpotong dua kali</p>
+            <ul className="flex flex-col gap-1.5">
+              {check.doubleDeduction.map((d) => (
+                <Row
+                  key={`${d.productId}${d.base}`}
+                  action={
+                    <Button size="sm" variant="outline" onClick={() => onOpen(d.productId)}>
+                      Buka resep
+                    </Button>
+                  }
+                >
+                  <b>{d.product}</b> memakai <b>{d.base}</b> dan juga {d.ingredients.join(', ')} langsung. Bahan itu sudah ada di dalam base; hapus baris {d.ingredients.length > 1 ? 'bahan-bahan itu' : 'bahan itu'} dari resep, kecuali memang ditambahkan lagi.
+                </Row>
+              ))}
+            </ul>
+          </div>
+        )}
+        {(check.zeroCost.length > 0 || check.baseZeroCost.length > 0) && (
+          <div>
+            <p className="mb-1.5 text-xs font-bold tracking-wide text-fg-muted uppercase">Harga bahan belum diisi (HPP kurang)</p>
+            <ul className="flex flex-col gap-1.5">
+              {check.zeroCost.map((z) => (
+                <Row key={z.id}>
+                  <b>{z.name}</b> Rp 0/{z.unit}, dipakai di {z.menus} menu ({z.examples.join(', ')}
+                  {z.menus > z.examples.length ? ', ...' : ''}). Isi harganya di Stok Bahan.
+                </Row>
+              ))}
+              {check.baseZeroCost.map((b) => (
+                <Row key={b.base}>
+                  Racikan <b>{b.base}</b>: harga {b.ingredients.join(', ')} masih Rp 0, jadi HPP per ml-nya terlalu rendah.
+                </Row>
+              ))}
+            </ul>
+          </div>
+        )}
+        {check.inactiveUsed.length > 0 && (
+          <div>
+            <p className="mb-1.5 text-xs font-bold tracking-wide text-fg-muted uppercase">Bahan nonaktif masih dipakai</p>
+            <ul className="flex flex-col gap-1.5">
+              {check.inactiveUsed.map((x) => (
+                <Row key={x.id}>
+                  <b>{x.name}</b> nonaktif tetapi masih ada di resep {x.menus} menu ({x.examples.join(', ')}); stoknya tetap terpotong. Ganti bahannya di resep, atau aktifkan lagi.
+                </Row>
+              ))}
+            </ul>
+          </div>
+        )}
+        {missing.length > 0 && (
+          <p className="text-sm text-fg-muted">
+            {missing.length} menu belum punya resep.{' '}
+            <button className="font-semibold text-primary" onClick={onShowMissing}>
+              Lihat →
+            </button>
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
