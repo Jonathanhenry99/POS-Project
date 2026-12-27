@@ -1,5 +1,5 @@
-import { Circle, ClipboardCheck, PackageMinus, PackagePlus, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { Circle, ClipboardCheck, FlaskConical, PackageMinus, PackagePlus, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { formatDateTime, formatNumber, formatRupiah, OPNAME_CHECK_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
@@ -58,6 +58,18 @@ function StockLevels() {
   const [station, setStation] = useState<'all' | Station>('all');
   const [editing, setEditing] = useState<StockLevel | 'new' | null>(null);
   const [moving, setMoving] = useState<{ item: StockLevel; type: MoveType } | null>(null);
+  // ?edit=<id> (mis. dari pengingat di halaman opname) langsung membuka form bahan itu.
+  const [params, setParams] = useSearchParams();
+  const editId = params.get('edit');
+  useEffect(() => {
+    const target = editId && data?.find((i) => i.id === editId);
+    if (!target) return;
+    setEditing(target);
+    setParams((p) => {
+      p.delete('edit');
+      return p;
+    }, { replace: true });
+  }, [editId, data, setParams]);
   const [search, setSearch] = useState('');
   const [lowOnly, setLowOnly] = useState(false);
   // Bahan nonaktif ikut tampil (bisa diaktifkan lagi atau dihapus) tetapi tidak dihitung sebagai "perlu dibeli".
@@ -456,7 +468,18 @@ interface OpnameRow {
 }
 
 interface OpnameDetail {
-  items: { ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; status?: OpnameCheckStatus; allowedQty?: number; detail: { sealed: number; gross: number; containers: number; packSize: number; tare: number } | null }[];
+  items: { ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; status?: OpnameCheckStatus; allowedQty?: number; detail: { sealed?: number; gross?: number; containers?: number; packSize?: number; tare?: number; physical?: number; inBase?: number } | null }[];
+  bases?: { baseId: string; name: string; unit: string; countedQty: number; detail: { gross?: number; tare?: number } | null }[];
+}
+
+/** Rincian hitungan: kemasan segel + timbangan, ditambah isi bahan ini di dalam sisa base. */
+function countDetail(d: NonNullable<OpnameDetail['items'][number]['detail']>) {
+  const sealed = d.sealed ?? 0;
+  const gross = d.gross ?? 0;
+  const tare = d.tare ?? 0;
+  const parts = [sealed > 0 ? `${formatNumber(sealed)} segel × ${formatNumber(d.packSize ?? 0)}` : '', gross > 0 ? (tare > 0 ? `timbang ${formatNumber(gross)} − wadah ${formatNumber(tare)}` : `terbuka ${formatNumber(gross)}`) : ''].filter(Boolean);
+  if (d.inBase) return `${parts.length ? parts.join(' + ') : `fisik ${formatNumber(d.physical ?? 0)}`} + dalam base ${formatNumber(d.inBase)}`;
+  return parts.join(' + ');
 }
 
 const CHECK_BADGE: Record<OpnameCheckStatus, 'red' | 'amber' | 'green' | 'blue' | 'stone'> = { hilang: 'red', wajar: 'amber', lebih: 'blue', patokan: 'stone', cocok: 'green' };
@@ -525,11 +548,7 @@ function OpnameHistory() {
                   <tr key={i.ingredientId}>
                     <td className="py-2">
                       {i.name}
-                      {i.detail && (
-                        <span className="block text-xs text-fg-subtle tabular">
-                          {[i.detail.sealed > 0 ? `${formatNumber(i.detail.sealed)} segel × ${formatNumber(i.detail.packSize)}` : '', i.detail.gross > 0 ? (i.detail.tare > 0 ? `timbang ${formatNumber(i.detail.gross)} − wadah ${formatNumber(i.detail.tare)}` : `terbuka ${formatNumber(i.detail.gross)}`) : ''].filter(Boolean).join(' + ')}
-                        </span>
-                      )}
+                      {i.detail && countDetail(i.detail) && <span className="block text-xs text-fg-subtle tabular">{countDetail(i.detail)}</span>}
                     </td>
                     <td className="py-2 text-right tabular">{formatNumber(i.systemQty)}</td>
                     <td className="py-2 text-right tabular">{formatNumber(i.countedQty)}</td>
@@ -543,6 +562,30 @@ function OpnameHistory() {
                   </tr>
                 ))}
               </tbody>
+              {!!detail.data.bases?.length && (
+                <tbody className="border-t-2 border-line">
+                  {detail.data.bases.map((b) => (
+                    <tr key={b.baseId}>
+                      <td className="py-2" colSpan={2}>
+                        <span className="flex items-center gap-1.5 font-semibold">
+                          <FlaskConical className="size-4 text-fg-muted" /> Sisa {b.name}
+                        </span>
+                        {b.detail?.gross ? (
+                          <span className="block text-xs text-fg-subtle tabular">
+                            timbang {formatNumber(b.detail.gross)} − jug {formatNumber(b.detail.tare ?? 0)}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className="py-2 text-right tabular">
+                        {formatNumber(b.countedQty)} {b.unit}
+                      </td>
+                      <td className="py-2 pl-2 text-right text-xs text-fg-muted" colSpan={2}>
+                        isinya masuk hitungan bahan
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              )}
             </table>
           )}
         </Modal>

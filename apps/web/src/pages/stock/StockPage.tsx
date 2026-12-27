@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock3,
+  FlaskConical,
   History,
   LogOut,
   PackageMinus,
@@ -19,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { can, defaultStation, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
+import { can, defaultStation, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, baseEquivalents, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { Badge, Button, Empty, ErrorNote, Field, Modal, MoneyInput, Skeleton, TextInput, cx, inputClass } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
@@ -32,10 +33,22 @@ import { useMyAttendance } from '../../lib/my-attendance';
 import { currentWeekStart, useWeek } from '../../lib/schedule';
 import { TodayShiftCard } from '../../components/WeekSchedule';
 
+/** Bahan racikan yang sisanya wajib diisi saat opname stasiun ini. */
+interface SheetBase {
+  id: string;
+  name: string;
+  unit: string;
+  batchYield: number;
+  /** Berat jug kosong (gr). 0 = barista mengisi isi bersih langsung. */
+  containerWeight: number;
+  components: { ingredientId: string; name: string; unit: string; qty: number }[];
+}
+
 interface Sheet {
   station: Station;
   businessDate: string;
   items: StockLevel[];
+  bases?: SheetBase[];
   doneToday: { id: string; userName: string; createdAt: string } | null;
 }
 
@@ -58,7 +71,10 @@ interface OpnameResult {
     /** Hitungan sebelumnya bahan ini (pembanding): siapa & kapan. */
     prevAt?: string | null;
     prevBy?: string | null;
+    /** physical = hitungan fisik bahan itu sendiri; inBase = isi bahan ini di dalam sisa base. */
+    detail?: { physical?: number; inBase?: number } | null;
   }[];
+  bases?: { baseId: string; name: string; unit: string; countedQty: number; detail: { gross?: number; tare?: number } | null }[];
 }
 
 type Mode = 'opname' | 'purchase' | 'waste';
@@ -188,6 +204,8 @@ function Opname() {
   const [counts, setCounts] = useState<Record<string, string>>({});
   // Bahan dengan kemasan: jumlah segel + berat timbangan (dengan wadah) + jumlah wadah.
   const [parts, setParts] = useState<Record<string, Part>>({});
+  // Sisa base racikan: berat timbangan bersama jug (atau isi bersih bila berat jug belum diatur) + jumlah jug.
+  const [baseParts, setBaseParts] = useState<Record<string, Part>>({});
   const [note, setNote] = useState('');
   const [showNote, setShowNote] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -211,20 +229,23 @@ function Opname() {
         setSheet(s);
         let draftCounts: Record<string, string> = {};
         let draftParts: Record<string, Part> = {};
+        let draftBases: Record<string, Part> = {};
         try {
-          // Draf lama hanya berisi angka per bahan; draf baru { counts, parts }.
+          // Draf lama hanya berisi angka per bahan; draf baru { counts, parts, bases }.
           const draft = JSON.parse(localStorage.getItem(`mourden.opname.${station}.${s.businessDate}`) ?? '{}');
           const isNew = draft && typeof draft === 'object' && 'counts' in draft;
           draftCounts = (isNew ? draft.counts : draft) ?? {};
           draftParts = (isNew ? draft.parts : {}) ?? {};
+          draftBases = (isNew ? draft.bases : {}) ?? {};
         } catch {
           /* draf rusak: mulai kosong */
         }
         setCounts(draftCounts);
         setParts(draftParts);
+        setBaseParts(draftBases);
         // Owner masih punya draf hitung ulang yang belum disimpan: langsung buka formulirnya.
         // Karyawan tidak bisa menghitung ulang stasiun yang sudah dihitung hari ini (ditolak server).
-        const hasDraft = Object.values(draftCounts).some((v) => v !== '') || Object.keys(draftParts).length > 0;
+        const hasDraft = Object.values(draftCounts).some((v) => v !== '') || Object.keys(draftParts).length > 0 || Object.keys(draftBases).length > 0;
         setRedo(hasDraft && isOwner);
         if (s.doneToday) {
           api<OpnameResult>(`/opname/${s.doneToday.id}`)
@@ -235,10 +256,10 @@ function Opname() {
       .catch((e) => setError(errorMessage(e)));
   }, [station, reload]);
 
-  const saveDraft = (nextCounts: Record<string, string>, nextParts: Record<string, Part>) => {
+  const saveDraft = (nextCounts: Record<string, string>, nextParts: Record<string, Part>, nextBases: Record<string, Part> = baseParts) => {
     if (!draftKey) return;
     try {
-      localStorage.setItem(draftKey, JSON.stringify({ counts: nextCounts, parts: nextParts }));
+      localStorage.setItem(draftKey, JSON.stringify({ counts: nextCounts, parts: nextParts, bases: nextBases }));
     } catch {
       /* abaikan */
     }
@@ -254,6 +275,11 @@ function Opname() {
     setParts(next);
     saveDraft(counts, next);
   };
+  const setBasePart = (id: string, key: keyof Part, v: string) => {
+    const next = { ...baseParts, [id]: { ...EMPTY_PART, ...baseParts[id], [key]: clean(v) } };
+    setBaseParts(next);
+    saveDraft(counts, parts, next);
+  };
 
   const packed = (i: StockLevel) => usesPackaging(packagingOf(i));
   const breakdownOf = (i: StockLevel) => {
@@ -267,17 +293,24 @@ function Opname() {
     return counts[id] !== undefined && counts[id] !== '';
   };
   const items = sheet?.items ?? [];
+  const bases = sheet?.bases ?? [];
+  const baseFilled = (id: string) => (baseParts[id]?.gross ?? '') !== '';
   const filled = items.filter((i) => isFilled(i.id));
-  // Bahan wajib harus dihitung sebelum opname bisa disimpan; yang opsional boleh dilewati.
+  // Bahan wajib dan sisa base harus diisi sebelum opname bisa disimpan; bahan opsional boleh dilewati.
   const required = items.filter((i) => i.opnameRequired);
   const requiredLeft = required.filter((i) => !isFilled(i.id));
-  const progress = required.length ? (required.length - requiredLeft.length) / required.length : items.length ? filled.length / items.length : 0;
+  const basesLeft = bases.filter((b) => !baseFilled(b.id));
+  const mustTotal = required.length + bases.length;
+  const mustLeft = requiredLeft.length + basesLeft.length;
+  const progress = mustTotal ? (mustTotal - mustLeft) / mustTotal : items.length ? filled.length / items.length : 0;
+  const matchesQuery = (name: string) => !query.trim() || name.toLowerCase().includes(query.trim().toLowerCase());
   const visible = items.filter((i) => {
-    if (query.trim() && !i.name.toLowerCase().includes(query.trim().toLowerCase())) return false;
+    if (!matchesQuery(i.name)) return false;
     if (filter === 'belum') return !isFilled(i.id);
     if (filter === 'sudah') return isFilled(i.id);
     return true;
   });
+  const visibleBases = bases.filter((b) => matchesQuery(`Sisa ${b.name}`) && (filter === 'semua' || (filter === 'sudah') === baseFilled(b.id)));
 
   const submit = async () => {
     if (!sheet) return;
@@ -286,8 +319,13 @@ function Opname() {
       setError(`${invalid.name}: ${countFromBreakdown(breakdownOf(invalid), packagingOf(invalid)).error}`);
       return;
     }
-    if (requiredLeft.length) {
-      setError(`Bahan wajib belum dihitung: ${requiredLeft.map((i) => i.name).join(', ')}`);
+    const badBase = bases.find((b) => baseFilled(b.id) && baseResult(b, baseParts[b.id]).error);
+    if (badBase) {
+      setError(`Sisa ${badBase.name}: ${baseResult(badBase, baseParts[badBase.id]).error}`);
+      return;
+    }
+    if (mustLeft) {
+      setError(`Wajib diisi: ${[...requiredLeft.map((i) => i.name), ...basesLeft.map((b) => `Sisa ${b.name}`)].join(', ')}`);
       return;
     }
     const missing = sheet.items.length - filled.length;
@@ -312,12 +350,19 @@ function Opname() {
               ? { ingredientId: i.id, countedQty: countFromBreakdown(breakdownOf(i), packagingOf(i)).qty, breakdown: breakdownOf(i) }
               : { ingredientId: i.id, countedQty: parseFloat(counts[i.id]) },
           ),
+          bases: bases.map((b) => {
+            const p = baseParts[b.id] ?? EMPTY_PART;
+            return b.containerWeight > 0
+              ? { baseId: b.id, countedQty: baseResult(b, p).qty, breakdown: baseBreakdown(p) }
+              : { baseId: b.id, countedQty: parseFloat(p.gross) || 0 };
+          }),
         },
       });
       if (draftKey) localStorage.removeItem(draftKey);
       setResult(res);
       setCounts({});
       setParts({});
+      setBaseParts({});
       setNote('');
       toast('Opname tersimpan');
     } catch (e) {
@@ -368,12 +413,12 @@ function Opname() {
               <div className="h-full rounded-full bg-white transition-all duration-500" style={{ width: `${progress * 100}%` }} />
             </div>
             <span className="text-sm font-bold tabular">
-              {required.length ? `Wajib ${required.length - requiredLeft.length}/${required.length}` : `${filled.length}/${items.length}`}
+              {mustTotal ? `Wajib ${mustTotal - mustLeft}/${mustTotal}` : `${filled.length}/${items.length}`}
             </span>
           </div>
           <p className="mt-2 text-xs text-white/75">
             {required.length
-              ? `${required.length} bahan wajib dihitung; ${items.length - required.length} lainnya opsional. Draf tersimpan otomatis.`
+              ? `${required.length} bahan wajib dihitung${bases.length ? ' + sisa base' : ''}; ${items.length - required.length} lainnya opsional. Draf tersimpan otomatis.`
               : 'Hitung fisik setiap bahan lalu isi jumlahnya. Draf tersimpan otomatis.'}{' '}
             {!isOwner && 'Stok sistem disembunyikan supaya hitungan jujur.'}
           </p>
@@ -398,6 +443,8 @@ function Opname() {
           </button>
         ))}
       </div>
+
+      {isOwner && sheet && <SetupReminder items={sheet.items} bases={bases} />}
 
       {showDone ? (
         <TodayOpnameView done={done} verdict={verdict} isOwner={isOwner} error={error} onRedo={() => setRedo(true)} />
@@ -438,7 +485,20 @@ function Opname() {
         </div>
       )}
       {sheet && !items.length && <Empty icon={<ClipboardCheck className="size-8" />} title={`Belum ada bahan di stasiun ${STATION_LABEL[station]}`}>Owner menambahkan bahan di Admin → Inventori.</Empty>}
-      {sheet && items.length > 0 && !visible.length && <Empty icon={<Search className="size-8" />} title="Tidak ada bahan yang cocok" />}
+      {sheet && items.length > 0 && !visible.length && !visibleBases.length && <Empty icon={<Search className="size-8" />} title="Tidak ada bahan yang cocok" />}
+
+      {visibleBases.length > 0 && (
+        <section className="flex flex-col gap-2">
+          <p className="flex items-center gap-2 px-1 pt-1 text-xs font-bold tracking-wide text-fg-muted uppercase">
+            <span className="size-2 rounded-full bg-danger" /> Sisa base racikan · wajib, isi 0 bila habis
+          </p>
+          <ul className="flex flex-col gap-2">
+            {visibleBases.map((b) => (
+              <BaseLeftover key={b.id} base={b} part={baseParts[b.id] ?? EMPTY_PART} done={baseFilled(b.id)} isOwner={isOwner} onChange={(k, v) => setBasePart(b.id, k, v)} />
+            ))}
+          </ul>
+        </section>
+      )}
 
       {(
         [
@@ -448,7 +508,7 @@ function Opname() {
       ).map(([group, list]) =>
         list.length === 0 ? null : (
           <section key={group} className="flex flex-col gap-2">
-            {required.length > 0 && (
+            {mustTotal > 0 && (
               <p className="flex items-center gap-2 px-1 pt-1 text-xs font-bold tracking-wide text-fg-muted uppercase">
                 {group === 'wajib' ? (
                   <>
@@ -520,8 +580,8 @@ function Opname() {
               >
                 <StickyNote className="size-5" />
               </button>
-              <Button size="lg" variant="success" className="flex-1" icon={<ClipboardCheck className="size-5" />} loading={busy} disabled={!filled.length || requiredLeft.length > 0} onClick={submit}>
-                {requiredLeft.length ? `${requiredLeft.length} bahan wajib belum diisi` : `Simpan opname · ${filled.length}/${items.length}`}
+              <Button size="lg" variant="success" className="flex-1" icon={<ClipboardCheck className="size-5" />} loading={busy} disabled={!filled.length || mustLeft > 0} onClick={submit}>
+                {mustLeft ? `${mustLeft} isian wajib belum diisi` : `Simpan opname · ${filled.length}/${items.length}`}
               </Button>
             </div>
           </div>
@@ -530,6 +590,59 @@ function Opname() {
       </>
       )}
     </div>
+  );
+}
+
+/**
+ * Pengingat untuk owner: bahan wajib yang belum diatur kemasannya dan base yang belum diisi berat jug-nya. Tanpa itu
+ * barista harus mengalikan/memotong berat wadah sendiri. Hilang sendiri setelah diatur; bisa disembunyikan.
+ */
+function SetupReminder({ items, bases }: { items: StockLevel[]; bases: SheetBase[] }) {
+  const todo = [
+    ...items.filter((i) => i.opnameRequired && !usesPackaging(packagingOf(i))).map((i) => ({ id: i.id, name: i.name, what: 'isi per kemasan & berat kotak/wadah kosong', to: `/admin/stok?edit=${i.id}` })),
+    ...bases.filter((b) => !b.containerWeight).map((b) => ({ id: b.id, name: b.name, what: 'berat jug kosong', to: `/admin/stok?tab=racikan&edit=${b.id}` })),
+  ];
+  const key = 'mourden.setupReminder.hidden';
+  const sig = todo.map((t) => t.id).sort().join(',');
+  const [hidden, setHidden] = useState(() => {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  });
+  if (!todo.length || hidden === sig) return null;
+  return (
+    <section className="animate-rise rounded-2xl border border-warning/40 bg-warning/8 p-3.5">
+      <p className="flex items-center gap-2 text-sm font-bold">
+        <TriangleAlert className="size-4 shrink-0 text-warning" /> Pengingat owner: biar opname cepat tanpa hitung manual
+      </p>
+      <ul className="mt-2 flex flex-col gap-1.5">
+        {todo.map((t) => (
+          <li key={t.id} className="flex items-center gap-2 text-sm">
+            <span className="min-w-0 flex-1">
+              <b>{t.name}</b> <span className="text-fg-muted">· {t.what}</span>
+            </span>
+            <Link to={t.to} className="press shrink-0 rounded-lg bg-surface px-3 py-1.5 text-xs font-bold text-primary shadow-card">
+              Atur
+            </Link>
+          </li>
+        ))}
+      </ul>
+      <button
+        onClick={() => {
+          setHidden(sig);
+          try {
+            localStorage.setItem(key, sig);
+          } catch {
+            /* abaikan */
+          }
+        }}
+        className="mt-2 text-xs font-semibold text-fg-muted underline decoration-dotted underline-offset-4 hover:text-fg"
+      >
+        Sembunyikan pengingat ini
+      </button>
+    </section>
   );
 }
 
@@ -662,6 +775,7 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
                   </p>
                   <p className="mt-0.5 text-xs text-fg-muted tabular">
                     Sistem {formatNumber(i.systemQty)} → dihitung {formatNumber(i.countedQty)} {i.unit}
+                    {inBaseNote(i)}
                   </p>
                   {(i.status === 'hilang' || i.status === 'wajar' || i.status === 'lebih') && (
                     <p className="text-xs text-fg-subtle tabular">
@@ -705,6 +819,7 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
                   <span className="block font-semibold">{i.name}</span>
                   <span className="text-xs text-fg-muted">
                     Dihitung {formatNumber(i.countedQty)} {i.unit}
+                    {inBaseNote(i)}
                   </span>
                 </span>
                 <span className={cx('rounded-lg px-2.5 py-1 text-sm font-bold tabular', i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
@@ -720,6 +835,8 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
           <Sparkles className="size-5" /> Semua cocok dengan sistem.
         </p>
       )}
+
+      <BaseSummary bases={done.bases} />
 
       {isOwner && verdict.more > 0 && (
         <p className="flex items-start gap-2 rounded-2xl border border-[#3b6fd4]/25 bg-[#3b6fd4]/6 px-3.5 py-2.5 text-xs text-fg-muted">
@@ -829,6 +946,95 @@ function PackedItem({ item: i, part, result, done, isOwner, onChange }: { item: 
   );
 }
 
+const BASE_HUE = '#8b5e34';
+
+function baseBreakdown(p: Part = EMPTY_PART) {
+  const gross = parseFloat(p.gross) || 0;
+  return { gross, containers: gross > 0 ? Math.max(1, Math.round(parseFloat(p.containers) || 1)) : 0 };
+}
+
+/** Isi bersih sisa base: ditimbang bersama jug (berat jug dipotong), atau diisi langsung bila berat jug belum diatur. */
+function baseResult(b: SheetBase, p: Part = EMPTY_PART): CountResult {
+  if (b.containerWeight > 0) return countFromBreakdown({ sealed: 0, ...baseBreakdown(p) }, { packSize: 0, containerWeight: b.containerWeight });
+  const qty = Math.max(0, parseFloat(p.gross) || 0);
+  return { qty, sealedQty: 0, openQty: qty, tare: 0, error: '' };
+}
+
+/**
+ * Sisa base racikan (mis. Base Kopi Susu di jug kulkas). Isi bahan mentahnya ikut dihitung sebagai stok bahan mentah,
+ * karena stoknya baru terpotong saat menu terjual. Barista cukup menimbang jug berisi base; berat jug dipotong sistem.
+ */
+function BaseLeftover({ base: b, part, done, isOwner, onChange }: { base: SheetBase; part: Part; done: boolean; isOwner: boolean; onChange: (key: keyof Part, value: string) => void }) {
+  const weighed = b.containerWeight > 0;
+  const result = baseResult(b, part);
+  const gross = parseFloat(part.gross) || 0;
+  const [manyJugs, setManyJugs] = useState(false);
+  const showContainers = weighed && (manyJugs || (parseFloat(part.containers) || 1) > 1);
+  const ok = done && !result.error;
+  const eq = ok && result.qty > 0 ? baseEquivalents([{ qty: result.qty, base: b }]) : null;
+  return (
+    <li className={cx('animate-rise flex flex-col gap-3 rounded-2xl border-2 bg-surface p-3 transition-colors', result.error && done ? 'border-danger/50' : ok ? 'border-success/50 bg-success/5' : 'border-transparent shadow-card')}>
+      <div className="flex items-center gap-3">
+        <span className="grid size-11 shrink-0 place-items-center rounded-xl text-white" style={{ background: ok ? 'var(--success)' : BASE_HUE }}>
+          {ok ? <Check className="size-5" strokeWidth={3} /> : <FlaskConical className="size-5" />}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="leading-tight font-semibold">
+            Sisa {b.name}
+            {!done && <span className="ml-1.5 rounded-full bg-danger/12 px-1.5 py-px align-[2px] text-[10px] font-bold text-danger">WAJIB</span>}
+          </p>
+          <p className="mt-0.5 text-xs text-fg-muted">
+            {weighed ? <>Timbang jug berisi base · jug kosong {formatNumber(b.containerWeight)} gr</> : <>Isi {b.unit} sisa base (lihat garis takaran di jug)</>}
+          </p>
+        </div>
+        {ok && (
+          <p className="shrink-0 text-right">
+            <span className="block text-lg leading-tight font-extrabold tabular">{formatNumber(result.qty)}</span>
+            <span className="text-xs font-semibold text-fg-subtle">{b.unit} bersih</span>
+          </p>
+        )}
+      </div>
+      <div className={cx('grid gap-2', showContainers ? 'grid-cols-[1.6fr_0.7fr]' : 'grid-cols-1')}>
+        <PartInput label={weighed ? 'Berat sisa base + jug (habis = 0)' : `Sisa base (habis = 0)`} suffix={weighed ? 'gr' : b.unit} value={part.gross} onChange={(v) => onChange('gross', v)} name={`Sisa ${b.name}`} />
+        {showContainers && <PartInput label="Jumlah jug" suffix="" placeholder="1" value={part.containers} onChange={(v) => onChange('containers', v)} name={`Jumlah jug ${b.name}`} />}
+      </div>
+      {weighed && !showContainers && (
+        <button type="button" onClick={() => setManyJugs(true)} className="-mt-1 self-start text-xs font-semibold text-fg-muted underline decoration-dotted underline-offset-4 hover:text-fg">
+          Base ada di lebih dari 1 jug dan ditimbang bersama?
+        </button>
+      )}
+      {done && result.error && <p className="text-sm font-semibold text-danger">{result.error}</p>}
+      {ok && weighed && gross > 0 && (
+        <p className="text-xs text-fg-muted tabular">
+          ({formatNumber(gross)} − {formatNumber(result.tare)} jug) = <b className="text-fg">{formatNumber(result.qty)} {b.unit}</b>
+        </p>
+      )}
+      {eq && (
+        <p className="rounded-xl bg-surface-2 px-3 py-2 text-xs text-fg-muted">
+          Isi base ini setara:{' '}
+          {b.components.map((c, idx) => (
+            <span key={c.ingredientId} className="tabular">
+              {idx > 0 && ' · '}
+              <b className="font-semibold text-fg">{c.name}</b> {formatNumber(eq.get(c.ingredientId) ?? 0)} {c.unit}
+            </span>
+          ))}
+        </p>
+      )}
+      {!weighed && isOwner && (
+        <p className="flex items-start gap-2 text-xs text-fg-muted">
+          <TriangleAlert className="mt-px size-4 shrink-0 text-warning" />
+          <span>
+            Berat jug kosong belum diatur, jadi barista harus membaca takaran ml.{' '}
+            <Link to={`/admin/stok?tab=racikan&edit=${b.id}`} className="font-semibold text-primary">
+              Atur berat jug →
+            </Link>
+          </span>
+        </p>
+      )}
+    </li>
+  );
+}
+
 function PartInput({ label, suffix, value, onChange, name, placeholder = '0' }: { label: string; suffix: string; value: string; onChange: (v: string) => void; name: string; placeholder?: string }) {
   return (
     <label className="min-w-0">
@@ -871,6 +1077,7 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
                   <span className="block font-semibold">{i.name}</span>
                   <span className="text-xs text-fg-muted">
                     Dihitung {formatNumber(i.countedQty)} {i.unit}
+                    {inBaseNote(i)}
                   </span>
                 </span>
                 <span className={cx('rounded-lg px-2.5 py-1 text-sm font-bold tabular', i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
@@ -887,10 +1094,40 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
           <Sparkles className="size-5" /> Semua cocok dengan sistem. Mantap!
         </p>
       )}
+      <BaseSummary bases={result.bases} />
       <Button size="lg" onClick={onDone}>
         Selesai
       </Button>
     </div>
+  );
+}
+
+const inBaseNote = (i: OpnameResult['items'][number]) =>
+  i.detail?.inBase ? ` (fisik ${formatNumber(i.detail.physical ?? 0)} + dalam base ${formatNumber(i.detail.inBase)})` : '';
+
+/** Sisa base yang tercatat di opname ini; isi bahan mentahnya sudah masuk ke hitungan bahan masing-masing. */
+function BaseSummary({ bases }: { bases?: OpnameResult['bases'] }) {
+  if (!bases?.length) return null;
+  return (
+    <section className="flex flex-col gap-2 rounded-2xl border border-line bg-surface px-3.5 py-3">
+      {bases.map((b) => (
+        <p key={b.baseId} className="flex items-center gap-2.5 text-sm">
+          <span className="grid size-8 shrink-0 place-items-center rounded-lg text-white" style={{ background: BASE_HUE }}>
+            <FlaskConical className="size-4" />
+          </span>
+          <span className="min-w-0 flex-1 font-semibold">Sisa {b.name}</span>
+          {b.detail?.gross ? (
+            <span className="text-xs text-fg-muted tabular">
+              {formatNumber(b.detail.gross)} − jug {formatNumber(b.detail.tare ?? 0)} =
+            </span>
+          ) : null}
+          <b className="tabular">
+            {formatNumber(b.countedQty)} {b.unit}
+          </b>
+        </p>
+      ))}
+      <p className="text-xs text-fg-muted">Bahan mentah di dalam sisa base sudah ditambahkan ke hitungan bahannya.</p>
+    </section>
   );
 }
 

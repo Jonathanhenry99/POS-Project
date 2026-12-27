@@ -1939,3 +1939,46 @@ describe('pemeriksaan resep', () => {
     expect(after.inactiveUsed.some((d: { name: string }) => d.name === 'Sirup Lama Cek')).toBe(false);
   });
 });
+
+describe('sisa base saat opname', () => {
+  it('wajib diisi; isi bahan mentahnya ditambahkan ke hitungan fisik dan berat jug dipotong', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const ing = async (name: string) => (await request(app).post('/api/ingredients').set(H).send({ name, unit: 'ml', station: 'kitchen', minStock: 0, costPerUnit: 10, initialStock: 2000 }).expect(201)).body.id as string;
+    const milk = await ing('Susu Sisa Base');
+    const evap = await ing('Evap Sisa Base');
+    const base = (await request(app).post('/api/bases').set(H).send({ name: 'Base Sisa Uji', unit: 'ml', station: 'kitchen', batchYield: 1000, containerWeight: 200, components: [{ ingredientId: milk, qty: 800 }, { ingredientId: evap, qty: 200 }] }).expect(201)).body.id as string;
+
+    // Karyawan juga melihat kolom sisa base (tanpa stok sistem).
+    const barista = (await request(app).post('/api/auth/login').send({ username: 'barista', pin: '1111' }).expect(200)).body.token;
+    const blind = (await request(app).get('/api/opname/sheet?station=kitchen').set({ Authorization: `Bearer ${barista}` }).expect(200)).body;
+    expect(blind.bases.find((b: { id: string }) => b.id === base)).toMatchObject({ name: 'Base Sisa Uji', batchYield: 1000, containerWeight: 200 });
+    const sheet = (await request(app).get('/api/opname/sheet?station=kitchen').set(H).expect(200)).body;
+    expect(sheet.bases.find((b: { id: string }) => b.id === base).components).toHaveLength(2);
+    // Base di stasiun lain (bar) tidak diminta di opname dapur.
+    expect(sheet.bases.every((b: { id: string }) => b.id === base)).toBe(true);
+
+    const others = sheet.items.filter((x: { opnameRequired: boolean; id: string }) => x.opnameRequired).map((x: { id: string; stock: number }) => ({ ingredientId: x.id, countedQty: x.stock }));
+    const items = [{ ingredientId: milk, countedQty: 1000 }, { ingredientId: evap, countedQty: 500 }, ...others];
+    const put = (bases: unknown) => request(app).put(`/api/opname/${randomUUID()}`).set(H).send({ station: 'kitchen', items, bases });
+
+    expect((await put(undefined).expect(400)).body.error).toMatch(/Sisa Base Sisa Uji belum diisi \(isi 0 bila habis\)/);
+    expect((await put([{ baseId: base, countedQty: 0, breakdown: { gross: 150, containers: 1 } }]).expect(400)).body.error).toMatch(/Sisa Base Sisa Uji: Berat timbangan lebih kecil/);
+
+    // Ditimbang 700 gr bersama jug 200 gr = 500 ml base = susu 400 ml + evap 100 ml.
+    const res = (await put([{ baseId: base, countedQty: 0, breakdown: { gross: 700, containers: 1 } }]).expect(201)).body;
+    expect(res.items.find((x: { ingredientId: string }) => x.ingredientId === milk)).toMatchObject({ countedQty: 1400, diff: -600, detail: { physical: 1000, inBase: 400 } });
+    expect(res.items.find((x: { ingredientId: string }) => x.ingredientId === evap)).toMatchObject({ countedQty: 600, detail: { physical: 500, inBase: 100 } });
+    expect(res.bases).toEqual([{ baseId: base, name: 'Base Sisa Uji', unit: 'ml', countedQty: 500, detail: { gross: 700, containers: 1, containerWeight: 200, tare: 200, parts: { [milk]: 400, [evap]: 100 } } }]);
+    // Stok sistem kini termasuk isi bahan mentah di dalam base.
+    const after = (await request(app).get('/api/opname/sheet?station=kitchen').set(H)).body.items;
+    expect(after.find((x: { id: string }) => x.id === milk).stock).toBe(1400);
+
+    // Sisa habis (0) tanpa timbangan diterima; bahan mentahnya tidak bertambah.
+    const zero = (await put([{ baseId: base, countedQty: 0 }]).expect(201)).body;
+    expect(zero.items.find((x: { ingredientId: string }) => x.ingredientId === milk)).toMatchObject({ countedQty: 1000, detail: null });
+
+    // Mengubah racikan tanpa mengirim berat jug (aplikasi lama) tidak menghapus berat jug.
+    await request(app).put(`/api/bases/${base}`).set(H).send({ name: 'Base Sisa Uji', unit: 'ml', station: 'kitchen', batchYield: 1000, components: [{ ingredientId: milk, qty: 800 }, { ingredientId: evap, qty: 200 }] }).expect(200);
+    expect((await request(app).get('/api/bases').set(H)).body.find((b: { id: string }) => b.id === base).containerWeight).toBe(200);
+  });
+});

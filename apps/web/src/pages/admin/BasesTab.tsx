@@ -1,6 +1,6 @@
-import { Beaker, FlaskConical, Pencil, Plus, Trash2, TriangleAlert } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import { Link } from 'react-router';
+import { Beaker, ClipboardCheck, FlaskConical, Pencil, Plus, Scale, Trash2, TriangleAlert } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
 import { formatNumber, formatRupiah, STATION_LABEL, type BaseIngredient, type Ingredient, type Station } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { SearchSelect } from '../../components/SearchSelect';
@@ -23,6 +23,18 @@ export function BasesTab() {
   const bases = useApi<BaseIngredient[]>('/bases');
   const raw = useApi<Ingredient[]>('/ingredients?all=1');
   const [editing, setEditing] = useState<BaseIngredient | 'new' | null>(null);
+  // ?edit=<id> (mis. dari pengingat di halaman opname) langsung membuka form racikan itu.
+  const [params, setParams] = useSearchParams();
+  const editId = params.get('edit');
+  useEffect(() => {
+    const target = editId && bases.data?.find((b) => b.id === editId);
+    if (!target || !raw.data) return;
+    setEditing(target);
+    setParams((p) => {
+      p.delete('edit');
+      return p;
+    }, { replace: true });
+  }, [editId, bases.data, raw.data, setParams]);
   const reload = () => {
     bases.reload();
     raw.reload();
@@ -125,6 +137,19 @@ function BaseCard({ base: b, index, onEdit }: { base: BaseIngredient; index: num
         </ul>
       </div>
 
+      {b.active && (
+        <p className={cx('flex items-start gap-2 rounded-2xl px-3 py-2 text-xs', b.containerWeight ? 'bg-surface-2 text-fg-muted' : 'bg-warning/12 text-[#8a5a00]')}>
+          <ClipboardCheck className="mt-0.5 size-4 shrink-0" />
+          {b.containerWeight ? (
+            <span>
+              Opname: barista menimbang sisa base bersama jug; berat jug kosong <b className="text-fg tabular">{formatNumber(b.containerWeight)} gr</b> dipotong otomatis.
+            </span>
+          ) : (
+            <span>Berat jug kosong belum diisi, jadi saat opname barista harus membaca takaran ml sisa base. Isi lewat Ubah supaya cukup ditimbang.</span>
+          )}
+        </p>
+      )}
+
       {missing.length > 0 && (
         <p className="flex items-start gap-2 rounded-2xl bg-warning/12 px-3 py-2 text-xs text-[#8a5a00]">
           <TriangleAlert className="mt-0.5 size-4 shrink-0" />
@@ -167,6 +192,7 @@ function BaseForm({ base, raw, onClose, onSaved }: { base: BaseIngredient | null
   const [unit, setUnit] = useState(base?.unit ?? 'ml');
   const [station, setStation] = useState<Station>(base?.station ?? 'bar');
   const [batchYield, setBatchYield] = useState(base ? String(base.batchYield) : '');
+  const [jug, setJug] = useState(base?.containerWeight ? String(base.containerWeight) : '');
   const [active, setActive] = useState(base?.active ?? true);
   const [lines, setLines] = useState<Line[]>(() =>
     base ? base.components.map((c, i) => ({ key: `${i}`, ingredientId: c.ingredientId, qty: String(c.qty) })) : [{ key: '0', ingredientId: '', qty: '' }],
@@ -195,7 +221,7 @@ function BaseForm({ base, raw, onClose, onSaved }: { base: BaseIngredient | null
     setBusy(true);
     setError('');
     try {
-      const body = { name, unit, station, batchYield: yieldN, active, components: complete.map((l) => ({ ingredientId: l.ingredientId, qty: num(l.qty) })) };
+      const body = { name, unit, station, batchYield: yieldN, containerWeight: Math.max(0, num(jug)), active, components: complete.map((l) => ({ ingredientId: l.ingredientId, qty: num(l.qty) })) };
       if (base) await api(`/bases/${base.id}`, { method: 'PUT', body });
       else await api('/bases', { method: 'POST', body });
       toast(`${name} disimpan · ${rpUnit(perUnit)}/${unit}`);
@@ -259,6 +285,16 @@ function BaseForm({ base, raw, onClose, onSaved }: { base: BaseIngredient | null
             <Field label="Stasiun">
               {(id) => <SearchSelect id={id} label="Stasiun" value={station} onChange={(v) => setStation(v as Station)} options={(['bar', 'kitchen', 'umum'] as Station[]).map((st) => ({ value: st, label: STATION_LABEL[st] }))} />}
             </Field>
+            <div className="col-span-2">
+              <Field label="Berat jug/wadah kosong (gr)" hint={`Untuk opname: barista menimbang sisa base bersama jug-nya, sistem memotong berat ini (1 gr dianggap 1 ${unit || 'ml'}). Kosongkan bila barista membaca takaran ml di jug.`}>
+                {(id) => (
+                  <div className="flex items-center gap-2">
+                    <Scale className="size-5 shrink-0 text-fg-subtle" />
+                    <TextInput id={id} inputMode="decimal" className="tabular" placeholder="Belum diisi (timbang 1 jug kosong)" value={jug} onChange={(e) => setJug(e.target.value)} />
+                  </div>
+                )}
+              </Field>
+            </div>
           </div>
 
           <section>

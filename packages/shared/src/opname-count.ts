@@ -46,3 +46,25 @@ export function countFromBreakdown(b: CountBreakdown, cfg: PackagingConfig): Cou
   const openQty = round3(Math.max(0, gross - tare));
   return { qty: round3(sealedQty + openQty), sealedQty, openQty, tare, error };
 }
+
+export interface BaseRecipe {
+  /** Hasil satu batch base (mis. 1610 ml). */
+  batchYield: number;
+  /** Bahan mentah per batch, dalam satuan bahan itu. */
+  components: { ingredientId: string; qty: number }[];
+}
+
+/**
+ * Isi bahan mentah di dalam sisa base. Stok bahan mentah baru terpotong saat menu berbahan base terjual (bukan saat
+ * base dibuat), jadi sisa base di kulkas masih terhitung stok bahan mentah: mis. sisa 1.070 ml dari batch 1.610 ml
+ * yang memakai fresh milk 800 ml berisi 531,677 ml fresh milk.
+ */
+export function baseEquivalents(leftovers: { qty: number; base: BaseRecipe }[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const { qty, base } of leftovers) {
+    if (!(qty > 0) || !(base.batchYield > 0)) continue;
+    for (const c of base.components) out.set(c.ingredientId, (out.get(c.ingredientId) ?? 0) + (qty * c.qty) / base.batchYield);
+  }
+  for (const [k, v] of out) out.set(k, round3(v));
+  return out;
+}

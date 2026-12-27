@@ -1,7 +1,7 @@
 // Bahan baku, pergerakan stok (masuk/terbuang/koreksi), dan stock opname harian.
 import { Router } from 'express';
 import { z } from 'zod';
-import { STATION_LABEL, businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
+import { STATION_LABEL, baseEquivalents, businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
 import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { HttpError, badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
@@ -112,6 +112,8 @@ const baseBody = z.object({
   station,
   /** Hasil satu batch dalam satuan base (mis. 1610 ml). */
   batchYield: z.number().positive().max(1e7),
+  /** Berat jug/wadah kosong (gr): dipotong saat sisa base ditimbang bersama jug-nya waktu opname. */
+  containerWeight: z.number().min(0).max(1e6).optional(),
   active: z.boolean().default(true),
   components: z
     .array(z.object({ ingredientId: uuid, qty: z.number().positive().max(1e7) }))
@@ -164,8 +166,8 @@ inventoryRouter.post('/bases', need('admin'), async (req, res) => {
   const id = await tx(async (c) => {
     await checkComponents(c, b.components);
     const { rows } = await c.query<{ id: string }>(
-      `insert into ingredients (name, unit, station, min_stock, cost_per_unit, active, kind, batch_yield) values ($1,$2,$3,0,0,$4,'base',$5) returning id`,
-      [b.name, b.unit, b.station, b.active, b.batchYield],
+      `insert into ingredients (name, unit, station, min_stock, cost_per_unit, active, kind, batch_yield, container_weight) values ($1,$2,$3,0,0,$4,'base',$5,$6) returning id`,
+      [b.name, b.unit, b.station, b.active, b.batchYield, b.containerWeight ?? 0],
     );
     for (const x of b.components) await c.query('insert into ingredient_components (base_id, ingredient_id, qty) values ($1,$2,$3)', [rows[0].id, x.ingredientId, x.qty]);
     await refreshBaseCosts(c);
@@ -182,7 +184,8 @@ inventoryRouter.put('/bases/:id', need('admin'), async (req, res) => {
     const { rowCount } = await c.query("select 1 from ingredients where id = $1 and kind = 'base' and deleted_at is null for update", [id]);
     if (!rowCount) throw notFound('Bahan racikan tidak ditemukan');
     await checkComponents(c, b.components, id);
-    await c.query('update ingredients set name = $2, unit = $3, station = $4, active = $5, batch_yield = $6, updated_at = now() where id = $1', [id, b.name, b.unit, b.station, b.active, b.batchYield]);
+    // Berat jug tidak dikirim (aplikasi versi lama): yang tersimpan dipertahankan.
+    await c.query('update ingredients set name = $2, unit = $3, station = $4, active = $5, batch_yield = $6, container_weight = coalesce($7, container_weight), updated_at = now() where id = $1', [id, b.name, b.unit, b.station, b.active, b.batchYield, b.containerWeight ?? null]);
     await c.query('delete from ingredient_components where base_id = $1', [id]);
     for (const x of b.components) await c.query('insert into ingredient_components (base_id, ingredient_id, qty) values ($1,$2,$3)', [id, x.ingredientId, x.qty]);
     await refreshBaseCosts(c);
@@ -317,20 +320,51 @@ inventoryRouter.get('/stock/movements', need('admin'), async (req, res) => {
 
 // ---------- Stock opname ----------
 
-/** Lembar opname: daftar bahan per stasiun beserta stok menurut sistem. */
+interface OpnameBase {
+  id: string;
+  name: string;
+  unit: string;
+  batchYield: number;
+  /** Berat jug kosong (gr). 0 = barista mengisi isi bersih (ml) langsung. */
+  containerWeight: number;
+  components: { ingredientId: string; name: string; unit: string; qty: number }[];
+}
+
+/**
+ * Bahan racikan yang sisanya wajib diisi saat opname stasiun ini: base aktif di stasiun ini, atau yang bahan
+ * penyusunnya ada di stasiun ini (isi bahan mentah di dalam base ikut terhitung di stasiun bahan itu).
+ */
+async function opnameBases(db: Db, st: string): Promise<OpnameBase[]> {
+  const { rows } = await db.query<OpnameBase>(
+    `select b.id, b.name, b.unit, b.batch_yield::float8 as "batchYield", coalesce(b.container_weight, 0)::float8 as "containerWeight",
+       json_agg(json_build_object('ingredientId', i.id, 'name', i.name, 'unit', i.unit, 'qty', bc.qty::float8) order by bc.qty desc) as components
+     from ingredients b
+     join ingredient_components bc on bc.base_id = b.id
+     join ingredients i on i.id = bc.ingredient_id
+     where b.kind = 'base' and b.active and b.deleted_at is null and b.batch_yield > 0
+     group by b.id
+     having b.station = $1 or bool_or(i.station = $1)
+     order by b.name`,
+    [st],
+  );
+  return rows;
+}
+
+/** Lembar opname: daftar bahan per stasiun beserta stok menurut sistem, plus base yang sisanya wajib diisi. */
 inventoryRouter.get('/opname/sheet', need('stock.opname'), async (req, res) => {
   const q = parse(z.object({ station }), req.query);
   const tz = await getTimezone(pool);
   const today = businessDate(new Date().toISOString(), tz);
-  const [levels, last] = await Promise.all([
+  const [levels, last, bases] = await Promise.all([
     getStockLevels(pool, { station: q.station }),
     pool.query(
       `select id, user_name as "userName", created_at as "createdAt" from opnames
        where station = $1 and business_date = $2 order by created_at desc limit 1`,
       [q.station, today],
     ),
+    opnameBases(pool, q.station),
   ]);
-  res.json({ station: q.station, businessDate: today, items: can(req.auth.user!.role, 'admin') ? levels : levels.map(hideSystemStock), doneToday: last.rows[0] ?? null });
+  res.json({ station: q.station, businessDate: today, items: can(req.auth.user!.role, 'admin') ? levels : levels.map(hideSystemStock), bases, doneToday: last.rows[0] ?? null });
 });
 
 const opnameBody = z.object({
@@ -347,6 +381,18 @@ const opnameBody = z.object({
     )
     .min(1)
     .max(500),
+  /** Sisa bahan racikan (wajib untuk base di stasiun ini; 0 bila habis). */
+  bases: z
+    .array(
+      z.object({
+        baseId: uuid,
+        countedQty: z.number().min(0).max(1e9),
+        /** Ditimbang bersama jug: server memotong berat jug yang tersimpan. */
+        breakdown: z.object({ gross: z.number().min(0).max(1e9), containers: z.number().int().min(0).max(100) }).optional(),
+      }),
+    )
+    .max(50)
+    .default([]),
 });
 
 /**
@@ -383,6 +429,26 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
     const sent = new Set(b.items.map((i) => i.ingredientId));
     const missing = required.filter((r) => !sent.has(r.id));
     if (missing.length) throw badRequest(`Bahan wajib belum dihitung: ${missing.map((m) => m.name).join(', ')}`);
+    // Sisa base wajib diisi: tanpa itu, bahan mentah di dalam base terbaca sebagai "kurang" (atau "lebih" setelah
+    // menu dibuat dari base yang sudah ada).
+    const bases = await opnameBases(c, b.station);
+    const sentBases = new Map(b.bases.map((x) => [x.baseId, x]));
+    const missingBases = bases.filter((x) => !sentBases.has(x.id));
+    if (missingBases.length)
+      throw badRequest(`Sisa ${missingBases.map((x) => x.name).join(', ')} belum diisi (isi 0 bila habis). Bila kolomnya tidak terlihat, tutup lalu buka lagi aplikasinya.`);
+    const leftovers = bases.map((base) => {
+      const x = sentBases.get(base.id)!;
+      if (!x.breakdown) return { base, qty: round3(x.countedQty), detail: null };
+      const r = countFromBreakdown({ sealed: 0, ...x.breakdown }, { packSize: 0, containerWeight: base.containerWeight });
+      if (r.error) throw badRequest(`Sisa ${base.name}: ${r.error}`);
+      return { base, qty: r.qty, detail: { ...x.breakdown, containerWeight: base.containerWeight, tare: r.tare } };
+    });
+    const inBase = baseEquivalents(leftovers);
+    for (const l of leftovers) {
+      // Isi bahan mentah per bahan disimpan untuk jejak (sisa base ini setara berapa fresh milk, dst).
+      const parts = Object.fromEntries(baseEquivalents([l]));
+      await c.query('insert into opname_bases (opname_id, base_id, counted_qty, detail) values ($1,$2,$3,$4)', [id, l.base.id, l.qty, JSON.stringify({ ...l.detail, parts })]);
+    }
     // Kunci baris bahan agar penjualan yang masuk bersamaan tidak membuat selisih ganda.
     const ids = b.items.map((i) => i.ingredientId);
     await c.query('select id from ingredients where id = any($1::uuid[]) order by id for update', [ids]);
@@ -400,6 +466,12 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
         counted = r.qty;
         detail = { ...item.breakdown, ...cfg, sealedQty: r.sealedQty, openQty: r.openQty, tare: r.tare };
       }
+      // Bahan mentah yang ada di dalam sisa base ikut terhitung sebagai stok bahan ini.
+      const fromBase = inBase.get(item.ingredientId) ?? 0;
+      if (fromBase > 0) {
+        detail = { ...detail, physical: round3(counted), inBase: fromBase };
+        counted = round3(counted + fromBase);
+      }
       const diff = round3(counted - level.stock);
       await c.query(
         `insert into opname_items (opname_id, ingredient_id, system_qty, counted_qty, diff, unit_cost, detail) values ($1,$2,$3,$4,$5,$6,$7)`,
@@ -413,7 +485,7 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
         );
       }
     }
-    await audit(c, user.id, 'create', 'opname', id, { station: b.station, count: b.items.length });
+    await audit(c, user.id, 'create', 'opname', id, { station: b.station, count: b.items.length, bases: leftovers.map((l) => ({ name: l.base.name, qty: l.qty })) });
     return 'created';
   });
   if (result === 'created') await stockChanged();
@@ -430,7 +502,7 @@ async function opnameDetail(id: string) {
     [id],
   );
   if (!head[0]) throw notFound();
-  const [{ rows }, settings] = await Promise.all([
+  const [{ rows }, settings, bases] = await Promise.all([
     pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number; prevAt: string | null; prevBy: string | null }>(
       `select oi.ingredient_id as "ingredientId", i.name, i.unit, oi.system_qty as "systemQty", oi.counted_qty as "countedQty",
          oi.diff, (oi.diff * oi.unit_cost)::float8 as "diffValue", oi.detail, oi.unit_cost as "costPerUnit",
@@ -452,6 +524,11 @@ async function opnameDetail(id: string) {
       [id],
     ),
     getSettings(pool),
+    pool.query(
+      `select ob.base_id as "baseId", i.name, i.unit, ob.counted_qty as "countedQty", ob.detail
+       from opname_bases ob join ingredients i on i.id = ob.base_id where ob.opname_id = $1 order by i.name`,
+      [id],
+    ),
   ]);
   const defaultTol = settings.stock?.tolerancePct ?? 3;
   const items = rows.map(({ costPerUnit, ...r }) => {
@@ -461,7 +538,7 @@ async function opnameDetail(id: string) {
     const excessValue = status === 'hilang' ? Math.round((-r.diff - allowedQty) * costPerUnit) : 0;
     return { ...r, tolerancePct, status, allowedQty, excessValue };
   });
-  return { opname: head[0], items };
+  return { opname: head[0], items, bases: bases.rows };
 }
 
 inventoryRouter.get('/opname/:id', need('stock.opname'), async (req, res) => {
