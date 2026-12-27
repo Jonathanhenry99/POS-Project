@@ -55,6 +55,9 @@ interface OpnameResult {
     allowedQty: number;
     tolerancePct: number;
     excessValue: number;
+    /** Hitungan sebelumnya bahan ini (pembanding): siapa & kapan. */
+    prevAt?: string | null;
+    prevBy?: string | null;
   }[];
 }
 
@@ -219,9 +222,10 @@ function Opname() {
         }
         setCounts(draftCounts);
         setParts(draftParts);
-        // Masih ada draf hitung ulang yang belum disimpan: langsung buka formulirnya.
+        // Owner masih punya draf hitung ulang yang belum disimpan: langsung buka formulirnya.
+        // Karyawan tidak bisa menghitung ulang stasiun yang sudah dihitung hari ini (ditolak server).
         const hasDraft = Object.values(draftCounts).some((v) => v !== '') || Object.keys(draftParts).length > 0;
-        setRedo(hasDraft);
+        setRedo(hasDraft && isOwner);
         if (s.doneToday) {
           api<OpnameResult>(`/opname/${s.doneToday.id}`)
             .then(setDone)
@@ -532,6 +536,8 @@ function Opname() {
 // ---------------------------------------------------------------- Hasil opname hari ini
 
 interface Verdict {
+  /** aman: tidak ada kurang/lebih di atas batas; lebih: hanya ada yang lebih; kurang: ada yang kurang. */
+  level: 'aman' | 'lebih' | 'kurang';
   safe: boolean;
   counted: number;
   match: number;
@@ -549,13 +555,15 @@ interface Verdict {
 function opnameVerdict(r: OpnameResult): Verdict {
   const by = (s: OpnameCheckStatus) => r.items.filter((i) => i.status === s);
   const flagged = by('hilang');
+  const more = by('lebih').length;
   return {
-    safe: flagged.length === 0,
+    level: flagged.length ? 'kurang' : more ? 'lebih' : 'aman',
+    safe: flagged.length === 0 && more === 0,
     counted: r.items.length,
     match: by('cocok').length,
     fine: by('wajar').length,
     flagged,
-    more: by('lebih').length,
+    more,
     baseline: by('patokan').length,
     diffCount: r.items.filter((i) => i.diff !== 0).length,
     excessValue: flagged.reduce((n, i) => n + i.excessValue, 0),
@@ -573,19 +581,22 @@ function HeroVerdict({ verdict, isOwner }: { verdict: Verdict | null; isOwner: b
         {verdict.counted} bahan dihitung · {verdict.counted - verdict.diffCount} cocok · {verdict.diffCount} ada selisih. Terima kasih!
       </p>
     );
+  const tone = { aman: 'bg-grad-success', lebih: 'bg-[#3b6fd4]', kurang: 'bg-grad-danger' }[verdict.level];
   return (
     <div className="animate-rise mt-3 flex items-center gap-3 rounded-2xl bg-white/10 p-3 ring-1 ring-white/15">
-      <span className={cx('grid size-11 shrink-0 place-items-center rounded-xl text-white', verdict.safe ? 'bg-grad-success' : 'bg-grad-danger')}>
+      <span className={cx('grid size-11 shrink-0 place-items-center rounded-xl text-white', tone)}>
         {verdict.safe ? <ShieldCheck className="size-6" /> : <ShieldAlert className="size-6" />}
       </span>
       <div className="min-w-0 flex-1">
         <p className="text-lg leading-tight font-extrabold">{verdict.safe ? 'Aman' : 'Perlu dicek'}</p>
         <p className="mt-0.5 text-xs text-white/75">
-          {verdict.safe
-            ? verdict.diffCount
-              ? 'Selisih masih dalam batas wajar pemakaian.'
-              : 'Semua hitungan cocok dengan sistem.'
-            : `${verdict.flagged.length} bahan kurang melebihi batas wajar (± ${formatRupiah(verdict.excessValue)})`}
+          {verdict.level === 'kurang'
+            ? `${verdict.flagged.length} bahan kurang melebihi batas wajar (± ${formatRupiah(verdict.excessValue)})${verdict.more ? `, ${verdict.more} lebih` : ''}`
+            : verdict.level === 'lebih'
+              ? `${verdict.more} bahan fisiknya lebih dari sistem. Pastikan bukan hitungan yang dilebihkan.`
+              : verdict.diffCount
+                ? 'Selisih masih dalam batas wajar pemakaian.'
+                : 'Semua hitungan cocok dengan sistem.'}
         </p>
       </div>
       <span className="shrink-0 text-right">
@@ -607,6 +618,7 @@ const CHECK_RANK: Record<OpnameCheckStatus, number> = { hilang: 0, lebih: 1, waj
 
 function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: OpnameResult | null; verdict: Verdict | null; isOwner: boolean; error: string; onRedo: () => void }) {
   const [showAll, setShowAll] = useState(false);
+  const tz = useStoreTz();
   if (error) return <ErrorNote>{error}</ErrorNote>;
   if (!done || !verdict)
     return (
@@ -624,10 +636,11 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
   return (
     <div className="flex flex-col gap-3">
       {isOwner ? (
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-4 gap-2">
           <Stat label="Cocok" value={String(verdict.match)} tone="good" />
           <Stat label="Wajar" value={String(verdict.fine + verdict.baseline)} tone="good" />
-          <Stat label="Perlu dicek" value={String(verdict.flagged.length)} tone={verdict.flagged.length ? 'warn' : 'good'} />
+          <Stat label="Lebih" value={String(verdict.more)} tone={verdict.more ? 'info' : 'good'} />
+          <Stat label="Kurang" value={String(verdict.flagged.length)} tone={verdict.flagged.length ? 'bad' : 'good'} />
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-2">
@@ -652,10 +665,11 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
                   </p>
                   {(i.status === 'hilang' || i.status === 'wajar' || i.status === 'lebih') && (
                     <p className="text-xs text-fg-subtle tabular">
-                      {i.usageQty > 0 ? `Terpakai ${formatNumber(i.usageQty)} ${i.unit} sejak hitungan lalu · batas wajar ±${formatNumber(i.allowedQty)} ${i.unit} (${formatNumber(i.tolerancePct)}%)` : 'Tidak ada penjualan sejak hitungan lalu'}
+                      {i.usageQty > 0 ? `Terpakai ${formatNumber(i.usageQty)} ${i.unit}` : 'Tidak ada penjualan'} sejak hitungan{' '}
+                      {i.prevBy && i.prevAt ? `${i.prevBy} ${formatTime(i.prevAt, tz)}` : 'lalu'}
+                      {i.usageQty > 0 && ` · batas wajar ±${formatNumber(i.allowedQty)} ${i.unit} (${formatNumber(i.tolerancePct)}%)`}
                     </p>
                   )}
-                  {i.status === 'lebih' && <p className="text-xs text-fg-subtle">Fisik lebih banyak: cek barang masuk yang belum dicatat atau takaran resep.</p>}
                 </div>
                 <span className="shrink-0 text-right">
                   {i.diff === 0 ? (
@@ -711,7 +725,7 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
         <p className="flex items-start gap-2 rounded-2xl border border-[#3b6fd4]/25 bg-[#3b6fd4]/6 px-3.5 py-2.5 text-xs text-fg-muted">
           <PackagePlus className="mt-px size-4 shrink-0 text-[#2f5bea]" />
           <span>
-            <b className="text-fg">{verdict.more} bahan lebih banyak dari sistem.</b> Bukan kehilangan, tetapi biasanya ada barang masuk yang belum dicatat atau takaran resep lebih besar dari kenyataan (HPP jadi terlalu tinggi).
+            <b className="text-fg">{verdict.more} bahan lebih banyak dari sistem.</b> Penyebab umum: barang masuk belum dicatat, takaran resep lebih besar dari kenyataan, atau hitungan yang dilebihkan. Stok sistem kini mengikuti hitungan ini; bila hitungannya dilebihkan, opname berikutnya akan menunjukkan kekurangan yang sama.
           </span>
         </p>
       )}
@@ -733,14 +747,20 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
       )}
 
       <div className="sticky bottom-0 z-10 -mx-4 -mb-4 flex gap-2 border-t border-line bg-surface/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur">
-        {isOwner && (
-          <Link to="/admin/stok?tab=opname" className="press flex h-14 shrink-0 items-center gap-2 rounded-2xl border border-line px-4 font-semibold text-fg-muted hover:text-fg">
-            <History className="size-5" /> Riwayat
-          </Link>
+        {isOwner ? (
+          <>
+            <Link to="/admin/stok?tab=opname" className="press flex h-14 shrink-0 items-center gap-2 rounded-2xl border border-line px-4 font-semibold text-fg-muted hover:text-fg">
+              <History className="size-5" /> Riwayat
+            </Link>
+            <Button size="lg" variant="outline" className="flex-1" icon={<RotateCcw className="size-5" />} onClick={onRedo}>
+              Hitung ulang
+            </Button>
+          </>
+        ) : (
+          <p className="flex min-h-14 flex-1 items-center gap-2 rounded-2xl bg-surface-2 px-4 py-2 text-sm text-fg-muted">
+            <CheckCircle2 className="size-5 shrink-0 text-success" /> Stasiun ini sudah dihitung hari ini. Bila ada yang salah hitung, minta owner menghitung ulang.
+          </p>
         )}
-        <Button size="lg" variant="outline" className="flex-1" icon={<RotateCcw className="size-5" />} onClick={onRedo}>
-          Hitung ulang
-        </Button>
       </div>
     </div>
   );
@@ -863,10 +883,17 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
   );
 }
 
-function Stat({ label, value, tone }: { label: string; value: string; tone: 'good' | 'warn' }) {
+const STAT_TONE = {
+  good: 'border-success/25 bg-success/6',
+  warn: 'border-warning/30 bg-warning/8',
+  bad: 'border-danger/30 bg-danger/8 text-danger',
+  info: 'border-[#3b6fd4]/30 bg-[#3b6fd4]/8 text-[#2f5bea]',
+};
+
+function Stat({ label, value, tone }: { label: string; value: string; tone: keyof typeof STAT_TONE }) {
   return (
-    <div className={cx('rounded-2xl border p-3 text-center', tone === 'good' ? 'border-success/25 bg-success/6' : 'border-warning/30 bg-warning/8')}>
-      <p className="text-xs font-semibold text-fg-muted">{label}</p>
+    <div className={cx('min-w-0 rounded-2xl border p-3 text-center', STAT_TONE[tone])}>
+      <p className="truncate text-xs font-semibold text-fg-muted">{label}</p>
       <p className="text-xl font-extrabold tabular">{value}</p>
     </div>
   );

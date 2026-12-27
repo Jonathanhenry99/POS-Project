@@ -364,11 +364,15 @@ describe('stok & opname', () => {
     await request(app).patch(`/api/ingredients/${susu.id}`).set(asOwner()).send({ packSize: 946, containerWeight: 30 }).expect(200);
     const cfg = (await request(app).get('/api/opname/sheet?station=bar').set(auth)).body.items.find((i: { id: string }) => i.id === susu.id);
     expect(cfg).toMatchObject({ packSize: 946, containerWeight: 30 });
+    // Bar sudah dihitung barista hari ini (tes sebelumnya): barista tidak bisa "menghitung ulang" untuk menutup
+    // selisihnya; hanya owner yang boleh.
+    const blocked = await request(app).put(`/api/opname/${randomUUID()}`).set(auth).send({ station: 'bar', items: [{ ingredientId: susu.id, countedQty: 1 }] }).expect(409);
+    expect(blocked.body.error).toMatch(/Opname Bar hari ini sudah dilakukan .*minta owner/);
     // Berat timbangan lebih kecil dari berat wadah ditolak, tidak ada yang tersimpan.
-    await request(app).put(`/api/opname/${randomUUID()}`).set(auth).send({ station: 'bar', items: [{ ingredientId: susu.id, countedQty: 0, breakdown: { sealed: 0, gross: 20, containers: 1 } }] }).expect(400);
+    await request(app).put(`/api/opname/${randomUUID()}`).set(asOwner()).send({ station: 'bar', items: [{ ingredientId: susu.id, countedQty: 0, breakdown: { sealed: 0, gross: 20, containers: 1 } }] }).expect(400);
     // Angka kiriman (1) diabaikan: server menghitung 10 x 946 + (280 - 30) = 9.710.
     const id = randomUUID();
-    const res = await request(app).put(`/api/opname/${id}`).set(auth).send({ station: 'bar', items: [{ ingredientId: susu.id, countedQty: 1, breakdown: { sealed: 10, gross: 280, containers: 1 } }] }).expect(201);
+    const res = await request(app).put(`/api/opname/${id}`).set(asOwner()).send({ station: 'bar', items: [{ ingredientId: susu.id, countedQty: 1, breakdown: { sealed: 10, gross: 280, containers: 1 } }] }).expect(201);
     expect(res.body.items[0]).toMatchObject({ countedQty: 9710, detail: { sealed: 10, gross: 280, containers: 1, packSize: 946, containerWeight: 30, sealedQty: 9460, openQty: 250, tare: 30 } });
     expect(await stockOf('Susu Segar')).toBe(9710);
     await request(app).patch(`/api/ingredients/${susu.id}`).set({ Authorization: `Bearer ${baristaToken}` }).send({ packSize: 1 }).expect(403);
@@ -1893,7 +1897,9 @@ describe('penilaian opname', () => {
     expect(await opname(4900)).toMatchObject({ diff: -100, status: 'patokan', firstCount: true });
     // Terpakai 1000 ml, toleransi bahan 3% = 30 ml: kurang 20 ml masih wajar.
     await sell(1000);
-    expect(await opname(3880)).toMatchObject({ diff: -20, usageQty: 1000, allowedQty: 30, status: 'wajar', excessValue: 0 });
+    const second = await opname(3880);
+    expect(second).toMatchObject({ diff: -20, usageQty: 1000, allowedQty: 30, status: 'wajar', excessValue: 0, prevBy: expect.any(String) });
+    expect(second.prevAt).toBeTruthy();
     // Terpakai lagi 1000 ml tetapi kurang 80 ml: 50 ml di atas batas = Rp 500.
     await sell(1000);
     const bad = await opname(2800);

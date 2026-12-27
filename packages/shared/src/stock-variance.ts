@@ -105,7 +105,7 @@ export function analyzeVariance(inputs: VarianceInput[], defaultTolerancePct: nu
  */
 export type OpnameCheckStatus = 'cocok' | 'wajar' | 'hilang' | 'lebih' | 'patokan';
 
-export const OPNAME_CHECK_LABEL: Record<OpnameCheckStatus, string> = { cocok: 'Cocok', wajar: 'Wajar', hilang: 'Perlu dicek', lebih: 'Lebih', patokan: 'Patokan awal' };
+export const OPNAME_CHECK_LABEL: Record<OpnameCheckStatus, string> = { cocok: 'Cocok', wajar: 'Wajar', hilang: 'Kurang', lebih: 'Lebih', patokan: 'Patokan awal' };
 
 export interface OpnameCheckInput {
   /** Hitung fisik - sistem. Negatif = bahan kurang. */

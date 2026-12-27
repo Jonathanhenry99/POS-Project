@@ -1,10 +1,10 @@
 // Bahan baku, pergerakan stok (masuk/terbuang/koreksi), dan stock opname harian.
 import { Router } from 'express';
 import { z } from 'zod';
-import { businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
+import { STATION_LABEL, businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
 import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
-import { badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
+import { HttpError, badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
 import { stockChanged } from '../notify';
 import { getIngredients, getSettings, getStockLevels, getTimezone, refreshBaseCosts, round3 } from '../repo';
 
@@ -365,6 +365,16 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
       [id, b.station, businessDate(new Date().toISOString(), tz), user.id, user.name, b.note],
     );
     if (!rowCount) return 'exists';
+    // Satu stasiun cukup sekali dihitung karyawan per hari. Tanpa ini, karyawan bisa melihat selisihnya lalu
+    // "menghitung ulang" dengan angka yang dilebihkan sehingga kekurangan tadi tertutup. Hitung ulang hanya oleh owner.
+    if (!can(user.role, 'admin')) {
+      await c.query('select pg_advisory_xact_lock(hashtext($1))', [`opname:${b.station}`]);
+      const { rows: prev } = await c.query<{ user_name: string }>(
+        'select user_name from opnames where station = $1 and business_date = $2 and id <> $3 order by created_at desc limit 1',
+        [b.station, businessDate(new Date().toISOString(), tz), id],
+      );
+      if (prev[0]) throw new HttpError(409, `Opname ${STATION_LABEL[b.station]} hari ini sudah dilakukan ${prev[0].user_name}. Bila ada yang salah hitung, minta owner menghitung ulang.`);
+    }
     // Bahan wajib opname di stasiun ini harus ikut dihitung; yang opsional boleh dilewati.
     const { rows: required } = await c.query<{ id: string; name: string }>(
       `select id, name from ingredients where station = $1 and active and kind = 'raw' and opname_required order by name`,
@@ -421,16 +431,18 @@ async function opnameDetail(id: string) {
   );
   if (!head[0]) throw notFound();
   const [{ rows }, settings] = await Promise.all([
-    pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number }>(
+    pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number; prevAt: string | null; prevBy: string | null }>(
       `select oi.ingredient_id as "ingredientId", i.name, i.unit, oi.system_qty as "systemQty", oi.counted_qty as "countedQty",
          oi.diff, (oi.diff * oi.unit_cost)::float8 as "diffValue", oi.detail, oi.unit_cost as "costPerUnit",
-         i.tolerance_pct as "tolerancePct", prev.at is null as "firstCount", coalesce(u.qty, 0)::float8 as "usageQty"
+         i.tolerance_pct as "tolerancePct", prev.at is null as "firstCount", coalesce(u.qty, 0)::float8 as "usageQty",
+         prev.at as "prevAt", prev.by as "prevBy"
        from opname_items oi
        join opnames o on o.id = oi.opname_id
        join ingredients i on i.id = oi.ingredient_id
        left join lateral (
-         select max(o2.created_at) as at from opname_items oi2 join opnames o2 on o2.id = oi2.opname_id
+         select o2.created_at as at, o2.user_name as by from opname_items oi2 join opnames o2 on o2.id = oi2.opname_id
          where oi2.ingredient_id = oi.ingredient_id and o2.created_at < o.created_at
+         order by o2.created_at desc limit 1
        ) prev on true
        left join lateral (
          select -sum(m.qty) as qty from stock_movements m
