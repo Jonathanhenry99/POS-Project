@@ -6,6 +6,7 @@ import { SearchSelect } from '../../components/SearchSelect';
 import { Badge, Button, Empty, ErrorNote, Modal, Spinner, cx, inputClass } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
 import { PageHeader } from './AdminRoutes';
+import { rpUnit } from './BasesTab';
 import { useApi } from './hooks';
 import { PillNav, SearchBox, matches } from './PillNav';
 
@@ -180,7 +181,14 @@ function RecipeEditor({
   const update = (idx: number, patch: Partial<RecipeLine>) => setLines((ls) => ls!.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
   // Baris baru dimulai kosong dan langsung membuka pencarian bahan.
   const add = (optionId: string | null) => ingredients.length && setLines((ls) => [...(ls ?? []), { optionId, ingredientId: '', qty: 1 }]);
-  const ingredientOptions = useMemo(() => ingredients.map((x) => ({ value: x.id, label: x.name, hint: x.unit, group: STATION_LABEL[x.station] })), [ingredients]);
+  // Bahan racikan (mis. Base Kopi Susu) tampil paling atas; harga per satuan ikut tampil supaya takaran mudah dinilai.
+  const ingredientOptions = useMemo(
+    () =>
+      [...ingredients]
+        .sort((a, b) => Number(b.kind === 'base') - Number(a.kind === 'base'))
+        .map((x) => ({ value: x.id, label: x.name, hint: `${x.unit} · ${rpUnit(x.costPerUnit)}/${x.unit}`, group: x.kind === 'base' ? 'Racikan (base)' : STATION_LABEL[x.station] })),
+    [ingredients],
+  );
 
   const submit = async () => {
     setBusy(true);
@@ -228,6 +236,17 @@ function RecipeEditor({
                   aria-label="Takaran"
                 />
                 <span className="w-12 text-sm text-fg-muted">{ing?.unit}</span>
+                {/* Biaya baris ini, mis. Base Kopi Susu 160 ml x Rp 37,27 = Rp 5.963. */}
+                <span className="w-32 shrink-0 text-right text-sm whitespace-nowrap tabular" title={ing ? `${rpUnit(ing.costPerUnit)}/${ing.unit}` : undefined}>
+                  {ing && l.qty ? (
+                    <>
+                      {ing.kind === 'base' && <span className="mr-1 rounded-full bg-[var(--lime)] px-1.5 py-px text-[10px] font-bold text-[var(--lime-ink)]">BASE</span>}
+                      {formatRupiah(Math.round(l.qty * ing.costPerUnit))}
+                    </>
+                  ) : (
+                    <span className="text-fg-subtle">-</span>
+                  )}
+                </span>
                 <button aria-label="Hapus bahan" onClick={() => setLines((ls) => ls!.filter((_, j) => j !== i))} className="ml-auto grid size-11 shrink-0 place-items-center rounded-xl text-fg-muted hover:bg-danger/10 hover:text-danger">
                   <Trash2 className="size-5" />
                 </button>

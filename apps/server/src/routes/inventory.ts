@@ -1,12 +1,12 @@
 // Bahan baku, pergerakan stok (masuk/terbuang/koreksi), dan stock opname harian.
 import { Router } from 'express';
 import { z } from 'zod';
-import { businessDate, can, countFromBreakdown } from '@mourden/shared';
+import { businessDate, can, countFromBreakdown, type BaseIngredient } from '@mourden/shared';
 import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
 import { stockChanged } from '../notify';
-import { getIngredients, getStockLevels, getTimezone, round3 } from '../repo';
+import { getIngredients, getStockLevels, getTimezone, refreshBaseCosts, round3 } from '../repo';
 
 export const inventoryRouter = Router();
 
@@ -34,26 +34,39 @@ function hideSystemStock<T extends { stock: number; avgDailyUsage: number; daysL
   return { ...level, stock: null, avgDailyUsage: null, daysLeft: null } as unknown as T;
 }
 
-const ingredientBody = z.object({
+// Kolom bahan tanpa nilai bawaan: dipakai apa adanya untuk ubah sebagian (PATCH), supaya kolom yang tidak dikirim
+// tidak ikut tertimpa nilai bawaan (mis. mengubah "wajib opname" tidak boleh mengaktifkan bahan nonaktif).
+const ingredientFields = {
   name: z.string().trim().min(1).max(80),
   unit: z.string().trim().min(1).max(12),
   station,
   minStock: z.number().min(0).max(1e9),
-  tolerancePct: z.number().min(0).max(100).nullable().optional(),
-  packSize: z.number().min(0).max(1e6).default(0),
-  containerWeight: z.number().min(0).max(1e6).default(0),
+  tolerancePct: z.number().min(0).max(100).nullable(),
+  packSize: z.number().min(0).max(1e6),
+  containerWeight: z.number().min(0).max(1e6),
   costPerUnit: z.number().min(0).max(1e9),
-  active: z.boolean().default(true),
+  active: z.boolean(),
+  /** Wajib dihitung saat stock opname (bawaan opsional). */
+  opnameRequired: z.boolean(),
+};
+const ingredientBody = z.object({
+  ...ingredientFields,
+  tolerancePct: ingredientFields.tolerancePct.optional(),
+  packSize: ingredientFields.packSize.default(0),
+  containerWeight: ingredientFields.containerWeight.default(0),
+  active: ingredientFields.active.default(true),
+  opnameRequired: ingredientFields.opnameRequired.default(false),
   /** Stok awal saat bahan dibuat (dicatat sebagai koreksi). */
   initialStock: z.number().min(0).max(1e9).optional(),
 });
+const ingredientPatch = z.object(ingredientFields).partial();
 
 inventoryRouter.post('/ingredients', need('admin'), async (req, res) => {
   const b = parse(ingredientBody, req.body);
   const id = await tx(async (c) => {
     const { rows } = await c.query(
-      'insert into ingredients (name, unit, station, min_stock, cost_per_unit, active, tolerance_pct, pack_size, container_weight) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id',
-      [b.name, b.unit, b.station, b.minStock, b.costPerUnit, b.active, b.tolerancePct ?? null, b.packSize, b.containerWeight],
+      'insert into ingredients (name, unit, station, min_stock, cost_per_unit, active, tolerance_pct, pack_size, container_weight, opname_required) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id',
+      [b.name, b.unit, b.station, b.minStock, b.costPerUnit, b.active, b.tolerancePct ?? null, b.packSize, b.containerWeight, b.opnameRequired],
     );
     if (b.initialStock) {
       await c.query(
@@ -69,8 +82,11 @@ inventoryRouter.post('/ingredients', need('admin'), async (req, res) => {
 });
 
 inventoryRouter.patch('/ingredients/:id', need('admin'), async (req, res) => {
-  const b = parse(ingredientBody.omit({ initialStock: true }).partial(), req.body);
-  const cols: Record<string, string> = { name: 'name', unit: 'unit', station: 'station', minStock: 'min_stock', costPerUnit: 'cost_per_unit', active: 'active', tolerancePct: 'tolerance_pct', packSize: 'pack_size', containerWeight: 'container_weight' };
+  const b = parse(ingredientPatch, req.body);
+  // Harga bahan racikan selalu dihitung dari bahan penyusunnya; tidak diisi manual.
+  const { rows: kindRows } = await pool.query<{ kind: string }>('select kind from ingredients where id = $1 and deleted_at is null', [req.params.id]);
+  if (kindRows[0]?.kind === 'base') delete b.costPerUnit;
+  const cols: Record<string, string> = { name: 'name', unit: 'unit', station: 'station', minStock: 'min_stock', costPerUnit: 'cost_per_unit', active: 'active', tolerancePct: 'tolerance_pct', packSize: 'pack_size', containerWeight: 'container_weight', opnameRequired: 'opname_required' };
   const sets: string[] = [];
   const vals: unknown[] = [];
   for (const [k, col] of Object.entries(cols)) {
@@ -82,8 +98,96 @@ inventoryRouter.patch('/ingredients/:id', need('admin'), async (req, res) => {
   vals.push(req.params.id);
   const { rowCount } = await pool.query(`update ingredients set ${[...sets, 'updated_at = now()'].join(', ')} where id = $${vals.length} and deleted_at is null`, vals);
   if (!rowCount) throw notFound();
+  if (b.costPerUnit !== undefined) await refreshBaseCosts(pool);
   await audit(pool, req.auth.user!.id, 'update', 'ingredient', String(req.params.id), b);
   await stockChanged({ silent: true });
+  res.json({ ok: true });
+});
+
+// ---------- Bahan racikan (base) ----------
+
+const baseBody = z.object({
+  name: z.string().trim().min(1).max(80),
+  unit: z.string().trim().min(1).max(12),
+  station,
+  /** Hasil satu batch dalam satuan base (mis. 1610 ml). */
+  batchYield: z.number().positive().max(1e7),
+  active: z.boolean().default(true),
+  components: z
+    .array(z.object({ ingredientId: uuid, qty: z.number().positive().max(1e7) }))
+    .min(1, 'Isi minimal satu bahan penyusun')
+    .max(30),
+});
+
+async function checkComponents(c: Db, components: { ingredientId: string }[], selfId?: string) {
+  const ids = components.map((x) => x.ingredientId);
+  if (new Set(ids).size !== ids.length) throw badRequest('Ada bahan penyusun yang dobel');
+  if (selfId && ids.includes(selfId)) throw badRequest('Bahan racikan tidak bisa memakai dirinya sendiri');
+  const { rows } = await c.query<{ id: string; name: string; kind: string }>('select id, name, kind from ingredients where id = any($1::uuid[]) and deleted_at is null', [ids]);
+  if (rows.length !== ids.length) throw badRequest('Ada bahan penyusun yang tidak ditemukan');
+  const nested = rows.find((r) => r.kind !== 'raw');
+  if (nested) throw badRequest(`${nested.name} adalah bahan racikan; penyusun harus bahan mentah`);
+}
+
+async function getBases(db: Db): Promise<BaseIngredient[]> {
+  const [bases, comps, used] = await Promise.all([
+    getIngredients(db, true).then((all) => all.filter((i) => i.kind === 'base')),
+    db.query<{ baseId: string; ingredientId: string; name: string; unit: string; qty: number; costPerUnit: number }>(
+      `select bc.base_id as "baseId", bc.ingredient_id as "ingredientId", i.name, i.unit, bc.qty, i.cost_per_unit as "costPerUnit"
+       from ingredient_components bc join ingredients i on i.id = bc.ingredient_id order by bc.qty desc`,
+    ),
+    db.query<{ ingredientId: string; name: string }>(
+      `select distinct ri.ingredient_id as "ingredientId", p.name from recipe_items ri join products p on p.id = ri.product_id
+       join ingredients i on i.id = ri.ingredient_id where i.kind = 'base' and p.deleted_at is null order by p.name`,
+    ),
+  ]);
+  return bases.map((b) => {
+    const components = comps.rows.filter((x) => x.baseId === b.id).map(({ baseId: _, ...x }) => ({ ...x, cost: x.qty * x.costPerUnit }));
+    return {
+      ...b,
+      kind: 'base' as const,
+      batchYield: b.batchYield ?? 0,
+      batchCost: components.reduce((n, x) => n + x.cost, 0),
+      components,
+      usedIn: used.rows.filter((u) => u.ingredientId === b.id).map((u) => u.name),
+    };
+  });
+}
+
+inventoryRouter.get('/bases', need('admin'), async (_req, res) => {
+  res.json(await getBases(pool));
+});
+
+/** Buat bahan racikan: nama, satuan, hasil per batch, dan bahan penyusun per batch. */
+inventoryRouter.post('/bases', need('admin'), async (req, res) => {
+  const b = parse(baseBody, req.body);
+  const id = await tx(async (c) => {
+    await checkComponents(c, b.components);
+    const { rows } = await c.query<{ id: string }>(
+      `insert into ingredients (name, unit, station, min_stock, cost_per_unit, active, kind, batch_yield) values ($1,$2,$3,0,0,$4,'base',$5) returning id`,
+      [b.name, b.unit, b.station, b.active, b.batchYield],
+    );
+    for (const x of b.components) await c.query('insert into ingredient_components (base_id, ingredient_id, qty) values ($1,$2,$3)', [rows[0].id, x.ingredientId, x.qty]);
+    await refreshBaseCosts(c);
+    await audit(c, req.auth.user!.id, 'create', 'base-ingredient', rows[0].id, b);
+    return rows[0].id;
+  });
+  res.status(201).json({ id });
+});
+
+inventoryRouter.put('/bases/:id', need('admin'), async (req, res) => {
+  const id = parse(uuid, req.params.id);
+  const b = parse(baseBody, req.body);
+  await tx(async (c) => {
+    const { rowCount } = await c.query("select 1 from ingredients where id = $1 and kind = 'base' and deleted_at is null for update", [id]);
+    if (!rowCount) throw notFound('Bahan racikan tidak ditemukan');
+    await checkComponents(c, b.components, id);
+    await c.query('update ingredients set name = $2, unit = $3, station = $4, active = $5, batch_yield = $6, updated_at = now() where id = $1', [id, b.name, b.unit, b.station, b.active, b.batchYield]);
+    await c.query('delete from ingredient_components where base_id = $1', [id]);
+    for (const x of b.components) await c.query('insert into ingredient_components (base_id, ingredient_id, qty) values ($1,$2,$3)', [id, x.ingredientId, x.qty]);
+    await refreshBaseCosts(c);
+    await audit(c, req.auth.user!.id, 'update', 'base-ingredient', id, b);
+  });
   res.json({ ok: true });
 });
 
@@ -100,11 +204,16 @@ const movementBody = z.object({
   note: z.string().max(200).default(''),
 });
 
-/** Menu yang resepnya masih memakai bahan ini (menu terhapus tidak dihitung). */
+/** Menu yang resepnya masih memakai bahan ini (menu terhapus tidak dihitung), plus bahan racikan yang memakainya. */
 async function recipesUsing(db: Db, ingredientId: string): Promise<string[]> {
   const { rows } = await db.query<{ name: string }>(
-    `select distinct p.name from recipe_items ri join products p on p.id = ri.product_id
-     where ri.ingredient_id = $1 and p.deleted_at is null order by p.name`,
+    `select name from (
+       select distinct p.name from recipe_items ri join products p on p.id = ri.product_id
+       where ri.ingredient_id = $1 and p.deleted_at is null
+       union
+       select distinct 'racikan ' || b.name from ingredient_components bc join ingredients b on b.id = bc.base_id
+       where bc.ingredient_id = $1 and b.deleted_at is null
+     ) x order by name`,
     [ingredientId],
   );
   return rows.map((r) => r.name);
@@ -145,12 +254,15 @@ inventoryRouter.post('/stock/movements', need('stock.record'), async (req, res) 
       const { rowCount } = await c.query('select 1 from stock_movements where id = $1', [b.id]);
       if (rowCount) return 'exists';
     }
-    const { rows } = await c.query<{ cost_per_unit: number }>('select cost_per_unit from ingredients where id = $1 and deleted_at is null for update', [b.ingredientId]);
+    const { rows } = await c.query<{ cost_per_unit: number; kind: string }>('select cost_per_unit, kind from ingredients where id = $1 and deleted_at is null for update', [b.ingredientId]);
     if (!rows[0]) throw notFound('Bahan tidak ditemukan');
+    if (rows[0].kind === 'base') throw badRequest('Bahan racikan tidak punya stok sendiri; catat bahan mentahnya');
     let unitCost = rows[0].cost_per_unit;
     if (b.type === 'purchase' && b.totalCost && b.qty > 0) {
       unitCost = b.totalCost / b.qty;
       await c.query('update ingredients set cost_per_unit = $1, updated_at = now() where id = $2', [unitCost, b.ingredientId]);
+      // Harga bahan racikan yang memakai bahan ini ikut diperbarui.
+      await refreshBaseCosts(c);
     }
     await c.query(
       `insert into stock_movements (id, ingredient_id, qty, type, unit_cost, note, user_id)
@@ -253,6 +365,14 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
       [id, b.station, businessDate(new Date().toISOString(), tz), user.id, user.name, b.note],
     );
     if (!rowCount) return 'exists';
+    // Bahan wajib opname di stasiun ini harus ikut dihitung; yang opsional boleh dilewati.
+    const { rows: required } = await c.query<{ id: string; name: string }>(
+      `select id, name from ingredients where station = $1 and active and kind = 'raw' and opname_required order by name`,
+      [b.station],
+    );
+    const sent = new Set(b.items.map((i) => i.ingredientId));
+    const missing = required.filter((r) => !sent.has(r.id));
+    if (missing.length) throw badRequest(`Bahan wajib belum dihitung: ${missing.map((m) => m.name).join(', ')}`);
     // Kunci baris bahan agar penjualan yang masuk bersamaan tidak membuat selisih ganda.
     const ids = b.items.map((i) => i.ingredientId);
     await c.query('select id from ingredients where id = any($1::uuid[]) order by id for update', [ids]);

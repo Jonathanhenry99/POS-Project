@@ -230,7 +230,10 @@ function Opname() {
   };
   const items = sheet?.items ?? [];
   const filled = items.filter((i) => isFilled(i.id));
-  const progress = items.length ? filled.length / items.length : 0;
+  // Bahan wajib harus dihitung sebelum opname bisa disimpan; yang opsional boleh dilewati.
+  const required = items.filter((i) => i.opnameRequired);
+  const requiredLeft = required.filter((i) => !isFilled(i.id));
+  const progress = required.length ? (required.length - requiredLeft.length) / required.length : items.length ? filled.length / items.length : 0;
   const visible = items.filter((i) => {
     if (query.trim() && !i.name.toLowerCase().includes(query.trim().toLowerCase())) return false;
     if (filter === 'belum') return !isFilled(i.id);
@@ -245,11 +248,15 @@ function Opname() {
       setError(`${invalid.name}: ${countFromBreakdown(breakdownOf(invalid), packagingOf(invalid)).error}`);
       return;
     }
+    if (requiredLeft.length) {
+      setError(`Bahan wajib belum dihitung: ${requiredLeft.map((i) => i.name).join(', ')}`);
+      return;
+    }
     const missing = sheet.items.length - filled.length;
     const ok = await confirmDialog({
       title: 'Simpan hasil opname?',
       message: missing
-        ? `${missing} bahan belum diisi dan tidak ikut dihitung. Stok sistem akan disesuaikan dengan hitungan Anda.`
+        ? `Semua bahan wajib sudah dihitung. ${missing} bahan opsional dilewati dan stoknya tidak diubah. Stok sistem bahan yang dihitung akan disesuaikan.`
         : 'Semua bahan sudah dihitung. Stok sistem akan disesuaikan dengan hitungan Anda.',
       confirmLabel: 'Simpan',
     });
@@ -309,11 +316,13 @@ function Opname() {
               <div className="h-full rounded-full bg-white transition-all duration-500" style={{ width: `${progress * 100}%` }} />
             </div>
             <span className="text-sm font-bold tabular">
-              {filled.length}/{items.length}
+              {required.length ? `Wajib ${required.length - requiredLeft.length}/${required.length}` : `${filled.length}/${items.length}`}
             </span>
           </div>
           <p className="mt-2 text-xs text-white/75">
-            Hitung fisik setiap bahan lalu isi jumlahnya. Draf tersimpan otomatis.{' '}
+            {required.length
+              ? `${required.length} bahan wajib dihitung; ${items.length - required.length} lainnya opsional. Draf tersimpan otomatis.`
+              : 'Hitung fisik setiap bahan lalu isi jumlahnya. Draf tersimpan otomatis.'}{' '}
             {!isOwner && 'Stok sistem disembunyikan supaya hitungan jujur.'}
           </p>
         </div>
@@ -373,8 +382,29 @@ function Opname() {
       {sheet && !items.length && <Empty icon={<ClipboardCheck className="size-8" />} title={`Belum ada bahan di stasiun ${STATION_LABEL[station]}`}>Owner menambahkan bahan di Admin → Inventori.</Empty>}
       {sheet && items.length > 0 && !visible.length && <Empty icon={<Search className="size-8" />} title="Tidak ada bahan yang cocok" />}
 
-      <ul className="flex flex-col gap-2">
-        {visible.map((i, idx) => {
+      {(
+        [
+          ['wajib', visible.filter((i) => i.opnameRequired)],
+          ['opsional', visible.filter((i) => !i.opnameRequired)],
+        ] as const
+      ).map(([group, list]) =>
+        list.length === 0 ? null : (
+          <section key={group} className="flex flex-col gap-2">
+            {required.length > 0 && (
+              <p className="flex items-center gap-2 px-1 pt-1 text-xs font-bold tracking-wide text-fg-muted uppercase">
+                {group === 'wajib' ? (
+                  <>
+                    <span className="size-2 rounded-full bg-danger" /> Wajib dihitung · {list.filter((i) => isFilled(i.id)).length}/{list.length}
+                  </>
+                ) : (
+                  <>
+                    <span className="size-2 rounded-full bg-line-strong" /> Opsional · boleh dilewati
+                  </>
+                )}
+              </p>
+            )}
+            <ul className="flex flex-col gap-2">
+              {list.map((i, idx) => {
           const done = isFilled(i.id);
           if (packed(i)) return <PackedItem key={i.id} item={i} part={parts[i.id] ?? EMPTY_PART} result={countFromBreakdown(breakdownOf(i), packagingOf(i))} done={done} isOwner={isOwner} onChange={(k, v) => setPart(i.id, k, v)} />;
           return (
@@ -390,7 +420,10 @@ function Opname() {
                 {done ? <Check className="size-5" strokeWidth={3} /> : initials(i.name)}
               </span>
               <div className="min-w-0 flex-1">
-                <p className="leading-tight font-semibold">{i.name}</p>
+                <p className="leading-tight font-semibold">
+                  {i.name}
+                  {i.opnameRequired && !done && <span className="ml-1.5 rounded-full bg-danger/12 px-1.5 py-px align-[2px] text-[10px] font-bold text-danger">WAJIB</span>}
+                </p>
                 <p className="mt-0.5 text-xs text-fg-muted">
                   Satuan {i.unit}
                   {isOwner && <> · sistem {formatNumber(i.stock)}</>}
@@ -410,7 +443,10 @@ function Opname() {
             </li>
           );
         })}
-      </ul>
+            </ul>
+          </section>
+        ),
+      )}
 
       {sheet && items.length > 0 && (
         <div className="sticky bottom-0 z-10 -mx-4 -mb-4 border-t border-line bg-surface/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur">
@@ -426,8 +462,8 @@ function Opname() {
               >
                 <StickyNote className="size-5" />
               </button>
-              <Button size="lg" variant="success" className="flex-1" icon={<ClipboardCheck className="size-5" />} loading={busy} disabled={!filled.length} onClick={submit}>
-                Simpan opname · {filled.length}/{items.length}
+              <Button size="lg" variant="success" className="flex-1" icon={<ClipboardCheck className="size-5" />} loading={busy} disabled={!filled.length || requiredLeft.length > 0} onClick={submit}>
+                {requiredLeft.length ? `${requiredLeft.length} bahan wajib belum diisi` : `Simpan opname · ${filled.length}/${items.length}`}
               </Button>
             </div>
           </div>
@@ -461,7 +497,10 @@ function PackedItem({ item: i, part, result, done, isOwner, onChange }: { item: 
           {done && !result.error ? <Check className="size-5" strokeWidth={3} /> : initials(i.name)}
         </span>
         <div className="min-w-0 flex-1">
-          <p className="leading-tight font-semibold">{i.name}</p>
+          <p className="leading-tight font-semibold">
+            {i.name}
+            {i.opnameRequired && !done && <span className="ml-1.5 rounded-full bg-danger/12 px-1.5 py-px align-[2px] text-[10px] font-bold text-danger">WAJIB</span>}
+          </p>
           <p className="mt-0.5 text-xs text-fg-muted">
             {cfg.packSize > 0 && <>1 kemasan = {formatNumber(cfg.packSize)} {i.unit}</>}
             {cfg.packSize > 0 && cfg.containerWeight > 0 && ' · '}

@@ -173,18 +173,28 @@ ordersRouter.put('/orders/:id', needDevice, need('pos.sell'), async (req, res) =
   res.status(result === 'created' ? 201 : 200).json({ ok: true, status: result });
 });
 
+/**
+ * Potong stok sesuai resep. Bahan racikan (mis. Base Kopi Susu 160 ml) diurai ke bahan mentah penyusunnya secara
+ * proporsional: 160 ml dari batch 1610 ml memotong 160/1610 dari setiap bahan penyusun batch itu.
+ */
 async function deductStockForOrder(c: Db, orderId: string, userId: string, at: string) {
   await c.query(
     `insert into stock_movements (ingredient_id, qty, type, unit_cost, ref_type, ref_id, user_id, created_at)
-     select ri.ingredient_id, -sum(ri.qty * oi.qty), 'sale', max(i.cost_per_unit), 'order', $1, $2, $3
-     from order_items oi
-     join recipe_items ri on ri.product_id = oi.product_id
-       and (ri.option_id is null or exists (
-         select 1 from jsonb_array_elements(oi.options) e where e->>'optionId' = ri.option_id::text
-       ))
-     join ingredients i on i.id = ri.ingredient_id
-     where oi.order_id = $1
-     group by ri.ingredient_id`,
+     select x.ingredient_id, -sum(x.qty), 'sale', max(i.cost_per_unit), 'order', $1, $2, $3
+     from (
+       select coalesce(bc.ingredient_id, ri.ingredient_id) as ingredient_id,
+         ri.qty * oi.qty * coalesce(bc.qty / nullif(b.batch_yield, 0), 1) as qty
+       from order_items oi
+       join recipe_items ri on ri.product_id = oi.product_id
+         and (ri.option_id is null or exists (
+           select 1 from jsonb_array_elements(oi.options) e where e->>'optionId' = ri.option_id::text
+         ))
+       join ingredients b on b.id = ri.ingredient_id
+       left join ingredient_components bc on b.kind = 'base' and bc.base_id = b.id
+       where oi.order_id = $1
+     ) x
+     join ingredients i on i.id = x.ingredient_id
+     group by x.ingredient_id`,
     [orderId, userId, at],
   );
 }

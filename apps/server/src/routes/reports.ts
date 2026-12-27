@@ -260,7 +260,7 @@ reportsRouter.get('/reports/stock-variance', need('admin'), async (req, res) => 
        from opname_items oi join opnames o on o.id = oi.opname_id
        where o.business_date between $1 and $2 group by 1
      ) op on op.ingredient_id = i.id
-     where i.active`,
+     where i.active and i.kind = 'raw'`,
     [q.from, q.to, settings.store.timezone],
   );
   res.json(analyzeVariance(rows, settings.stock?.tolerancePct ?? 3));

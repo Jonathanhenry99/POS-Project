@@ -1783,3 +1783,96 @@ describe('gaji per jam: jam khusus & potong karena telat', () => {
     await request(app).put('/api/settings').set(H).send({ attendance: { enabled: false, countFrom: null } }).expect(200);
   });
 });
+
+describe('bahan racikan (base) & wajib opname', () => {
+  it('base dari bahan mentah: harga per ml otomatis, jual menu memotong bahan mentah proporsional, harga ikut berubah', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const epoch = (await request(app).get('/api/data-epoch').set(H)).body.id;
+    const dev = () => ({ ...asDevice('kasir'), ...(epoch ? { 'X-Data-Epoch': epoch } : {}) });
+    const ing = async (name: string, unit: string, costPerUnit: number) =>
+      (await request(app).post('/api/ingredients').set(H).send({ name, unit, station: 'bar', minStock: 0, costPerUnit, initialStock: 5000 }).expect(201)).body.id as string;
+    // Batch 10 porsi = 1610 ml: beans 144 g (18 g x 8), krimer 240 g, fresh milk 800 ml, evaporasi 300 ml.
+    const beans = await ing('Beans Uji Base', 'gr', 250);
+    const krimer = await ing('Krimer Uji Base', 'gr', 20);
+    const milk = await ing('Fresh Milk Uji Base', 'ml', 18);
+    const evap = await ing('Evaporasi Uji Base', 'ml', 16);
+    const aren = await ing('Gula Aren Uji Base', 'ml', 30);
+    const components = [
+      { ingredientId: beans, qty: 144 },
+      { ingredientId: krimer, qty: 240 },
+      { ingredientId: milk, qty: 800 },
+      { ingredientId: evap, qty: 300 },
+    ];
+    await request(app).post('/api/bases').set(dev()).send({ name: 'x', unit: 'ml', station: 'bar', batchYield: 1610, components }).expect(403);
+    await request(app).post('/api/bases').set(H).send({ name: 'Dobel', unit: 'ml', station: 'bar', batchYield: 10, components: [components[0], components[0]] }).expect(400);
+    const base = (await request(app).post('/api/bases').set(H).send({ name: 'Base Kopi Susu Uji', unit: 'ml', station: 'bar', batchYield: 1610, components }).expect(201)).body.id;
+    // Base tidak boleh berisi base lain.
+    await request(app).post('/api/bases').set(H).send({ name: 'Bertingkat', unit: 'ml', station: 'bar', batchYield: 100, components: [{ ingredientId: base, qty: 50 }] }).expect(400);
+
+    // Biaya batch 36.000 + 4.800 + 14.400 + 4.800 = 60.000 -> per ml 60.000 / 1610.
+    const bases = (await request(app).get('/api/bases').set(H).expect(200)).body;
+    const b = bases.find((x: { id: string }) => x.id === base);
+    expect(b).toMatchObject({ kind: 'base', batchYield: 1610, batchCost: 60000 });
+    expect(b.costPerUnit).toBeCloseTo(60000 / 1610, 3);
+    // Base tidak punya stok: tidak ada di daftar stok, tetapi bisa dipilih di resep.
+    expect((await request(app).get('/api/ingredients').set(H).expect(200)).body.some((x: { id: string }) => x.id === base)).toBe(false);
+    expect((await request(app).get('/api/ingredients?all=1').set(H).expect(200)).body.find((x: { id: string }) => x.id === base)).toMatchObject({ kind: 'base' });
+    await request(app).post('/api/stock/movements').set(H).send({ ingredientId: base, type: 'purchase', qty: 100 }).expect(400);
+
+    // Menu Kopi Susu Aren: base 160 ml + gula aren 15 ml.
+    const cat = (await request(app).get('/api/admin/catalog').set(H).expect(200)).body.categories[0];
+    const productId = (await request(app).post('/api/products').set(H).send({ categoryId: cat.id, name: 'Kopi Susu Aren Uji', price: 25000 }).expect(201)).body.id;
+    await request(app).put(`/api/recipes/${productId}`).set(H).send({ lines: [{ optionId: null, ingredientId: base, qty: 160 }, { optionId: null, ingredientId: aren, qty: 15 }] }).expect(200);
+    const summary = (await request(app).get('/api/recipes').set(H).expect(200)).body.find((r: { productId: string }) => r.productId === productId);
+    expect(summary.cost).toBe(Math.round((160 * 60000) / 1610 + 15 * 30));
+
+    // Jual 2 gelas: stok bahan mentah turun proporsional; base sendiri tidak punya pergerakan.
+    const now = new Date().toISOString();
+    const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date());
+    const day: BusinessDay = { id: randomUUID(), deviceId: 'client', businessDate: date, openedAt: now, openedById: userId('kasir'), openedByName: 'Kasir 1', closedAt: null, closedById: null, closedByName: '', closingNote: '', shiftIds: [], summary: null };
+    const shift: Shift = { id: randomUUID(), deviceId: 'client', businessDayId: day.id, openedAt: now, openedById: userId('kasir'), openedByName: 'Kasir 1', openingCash: 0, cashMovements: [], closedAt: null, closedById: null, closedByName: '', countedCash: null, closingNote: '', summary: null };
+    await request(app).put(`/api/business-days/${day.id}`).set(dev()).send(day).expect(200);
+    await request(app).put(`/api/shifts/${shift.id}`).set(dev()).send(shift).expect(200);
+    catalog.products.push({ id: productId, categoryId: cat.id, name: 'Kopi Susu Aren Uji', sku: null, price: 25000, active: true, soldOut: false, sort: 0, optionGroupIds: [] } as unknown as Catalog['products'][number]);
+    const order = makeOrder('Kopi Susu Aren Uji', [], 2, { shiftId: shift.id });
+    await request(app).put(`/api/orders/${order.id}`).set(dev()).send(order).expect(201);
+    const moves = (await pool.query<{ ingredient_id: string; qty: number }>("select ingredient_id, qty::float8 as qty from stock_movements where ref_id = $1 and type = 'sale'", [order.id])).rows;
+    const used = Object.fromEntries(moves.map((m) => [m.ingredient_id, -m.qty]));
+    expect(used[beans]).toBeCloseTo((2 * 160 * 144) / 1610, 2);
+    expect(used[milk]).toBeCloseTo((2 * 160 * 800) / 1610, 2);
+    expect(used[evap]).toBeCloseTo((2 * 160 * 300) / 1610, 2);
+    expect(used[aren]).toBeCloseTo(30, 3);
+    expect(used[base]).toBeUndefined();
+
+    // Beans dibeli lebih mahal: harga base ikut naik. Bahan mentah yang dipakai base tidak bisa dihapus.
+    await request(app).post('/api/stock/movements').set(H).send({ ingredientId: beans, type: 'purchase', qty: 1000, totalCost: 300000 }).expect(201);
+    const after = (await request(app).get('/api/bases').set(H)).body.find((x: { id: string }) => x.id === base);
+    expect(after.costPerUnit).toBeCloseTo((144 * 300 + 4800 + 14400 + 4800) / 1610, 3);
+    expect(after.usedIn).toEqual(['Kopi Susu Aren Uji']);
+    expect((await request(app).delete(`/api/ingredients/${milk}`).set(H).expect(400)).body.error).toMatch(/racikan Base Kopi Susu Uji/);
+  });
+
+  it('wajib opname per bahan: yang wajib harus dihitung, yang opsional boleh dilewati; ubah tanda tidak mengubah kolom lain', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const make = async (name: string, active = true) =>
+      (await request(app).post('/api/ingredients').set(H).send({ name, unit: 'ml', station: 'kitchen', minStock: 0, costPerUnit: 1, packSize: 946, containerWeight: 30, active }).expect(201)).body.id as string;
+    const wajib = await make('Susu Wajib Opname');
+    const opsional = await make('Sirup Opsional Opname');
+    const off = await make('Bahan Nonaktif Opname', false);
+    await request(app).patch(`/api/ingredients/${wajib}`).set(H).send({ opnameRequired: true }).expect(200);
+    // Mengubah tanda wajib saja tidak boleh mengaktifkan bahan nonaktif atau menghapus pengaturan kemasan.
+    await request(app).patch(`/api/ingredients/${off}`).set(H).send({ opnameRequired: true }).expect(200);
+    const all = (await request(app).get('/api/ingredients?all=1').set(H)).body;
+    expect(all.find((x: { id: string }) => x.id === off)).toMatchObject({ active: false, opnameRequired: true, packSize: 946, containerWeight: 30 });
+    expect(all.find((x: { id: string }) => x.id === wajib)).toMatchObject({ active: true, opnameRequired: true });
+
+    const sheet = (await request(app).get('/api/opname/sheet?station=kitchen').set(H).expect(200)).body;
+    expect(sheet.items.find((x: { id: string }) => x.id === wajib).opnameRequired).toBe(true);
+    // Hanya mengirim bahan opsional: ditolak karena bahan wajib belum dihitung (bahan nonaktif tidak dihitung).
+    const res = await request(app).put(`/api/opname/${randomUUID()}`).set(H).send({ station: 'kitchen', items: [{ ingredientId: opsional, countedQty: 10 }] }).expect(400);
+    expect(res.body.error).toMatch(/Susu Wajib Opname/);
+    expect(res.body.error).not.toMatch(/Nonaktif/);
+    const others = sheet.items.filter((x: { opnameRequired: boolean; id: string }) => x.opnameRequired && x.id !== wajib).map((x: { id: string }) => ({ ingredientId: x.id, countedQty: 1 }));
+    await request(app).put(`/api/opname/${randomUUID()}`).set(H).send({ station: 'kitchen', items: [{ ingredientId: wajib, countedQty: 900 }, ...others] }).expect(201);
+  });
+});

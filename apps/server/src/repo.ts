@@ -42,7 +42,7 @@ export async function getCatalog(db: Db, includeInactive = false): Promise<Catal
   };
 }
 
-const ingredientCols = `i.id, i.name, i.unit, i.station, i.min_stock as "minStock", i.cost_per_unit as "costPerUnit", i.active, i.tolerance_pct as "tolerancePct", i.pack_size as "packSize", i.container_weight as "containerWeight"`;
+const ingredientCols = `i.id, i.name, i.unit, i.station, i.min_stock as "minStock", i.cost_per_unit as "costPerUnit", i.active, i.tolerance_pct as "tolerancePct", i.pack_size as "packSize", i.container_weight as "containerWeight", i.kind, i.batch_yield::float8 as "batchYield", i.opname_required as "opnameRequired"`;
 
 export async function getIngredients(db: Db, includeInactive = false): Promise<Ingredient[]> {
   const { rows } = await db.query(
@@ -54,8 +54,9 @@ export async function getIngredients(db: Db, includeInactive = false): Promise<I
 /** Stok saat ini, rata-rata pemakaian 7 hari, perkiraan hari habis, dan status. */
 export async function getStockLevels(db: Db, opts: { station?: string; ids?: string[]; includeInactive?: boolean } = {}): Promise<StockLevel[]> {
   const params: unknown[] = [];
-  // Bahan yang dihapus selalu nonaktif, jadi 'i.active' sudah menyaringnya.
-  const where = [opts.includeInactive ? 'i.deleted_at is null' : 'i.active'];
+  // Bahan yang dihapus selalu nonaktif, jadi 'i.active' sudah menyaringnya. Bahan racikan tidak punya stok sendiri
+  // (penjualannya memotong bahan mentah penyusunnya), jadi tidak ikut daftar stok maupun opname.
+  const where = [opts.includeInactive ? 'i.deleted_at is null' : 'i.active', "i.kind = 'raw'"];
   if (opts.station) {
     params.push(opts.station);
     where.push(`i.station = $${params.length}`);
@@ -90,3 +91,17 @@ export async function getStockLevels(db: Db, opts: { station?: string; ids?: str
 export function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
+
+/**
+ * Hitung ulang harga per satuan semua bahan racikan dari bahan penyusunnya (biaya batch / hasil batch). Dipanggil
+ * setelah harga bahan mentah berubah (barang masuk, ubah harga) atau resep batch diubah.
+ */
+export async function refreshBaseCosts(db: Db): Promise<void> {
+  await db.query(
+    `update ingredients b set cost_per_unit = coalesce((
+       select sum(bc.qty * i.cost_per_unit) from ingredient_components bc join ingredients i on i.id = bc.ingredient_id where bc.base_id = b.id
+     ), 0) / b.batch_yield, updated_at = now()
+     where b.kind = 'base' and b.batch_yield > 0`,
+  );
+}
+

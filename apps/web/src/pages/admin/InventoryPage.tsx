@@ -1,4 +1,4 @@
-import { PackageMinus, PackagePlus, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Circle, ClipboardCheck, PackageMinus, PackagePlus, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { formatDateTime, formatNumber, formatRupiah, STATION_LABEL, type StockLevel, type Station } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
@@ -9,6 +9,7 @@ import { uuid } from '../../lib/id';
 import { refreshBootstrap } from '../../lib/sync';
 import { PageHeader } from './AdminRoutes';
 import { addDays, formatDateLabel, storeTimezone, today, useApi } from './hooks';
+import { BasesTab } from './BasesTab';
 import { PillNav, SearchBox, matches } from './PillNav';
 import { DateRangeBar } from './ReportsPage';
 
@@ -22,22 +23,24 @@ const TYPE_LABEL: Record<string, string> = {
 };
 
 export function InventoryPage() {
-  const [tab, setTab] = useState<'stok' | 'riwayat' | 'opname'>('stok');
+  const [tab, setTab] = useState<'stok' | 'racikan' | 'riwayat' | 'opname'>('stok');
   return (
     <div className="p-4">
       <PageHeader title="Stok bahan" subtitle="Stok berkurang otomatis dari penjualan sesuai resep" />
-      <div className="mb-4 max-w-md">
+      <div className="mb-4 max-w-xl">
         <Segmented
           value={tab}
           onChange={setTab}
           options={[
             { value: 'stok', label: 'Stok' },
+            { value: 'racikan', label: 'Racikan' },
             { value: 'riwayat', label: 'Pergerakan' },
             { value: 'opname', label: 'Opname' },
           ]}
         />
       </div>
       {tab === 'stok' && <StockLevels />}
+      {tab === 'racikan' && <BasesTab />}
       {tab === 'riwayat' && <Movements />}
       {tab === 'opname' && <OpnameHistory />}
     </div>
@@ -59,6 +62,21 @@ function StockLevels() {
   const list = found.filter((i) => station === 'all' || i.station === station);
   const lowCount = (data ?? []).filter(isLow).length;
   const value = list.reduce((s, i) => s + Math.max(0, i.stock) * i.costPerUnit, 0);
+  const requiredCount = (data ?? []).filter((i) => i.active && i.opnameRequired).length;
+  const [toggling, setToggling] = useState('');
+  // Tandai wajib/opsional opname langsung dari daftar (satu ketukan).
+  const toggleOpname = async (i: StockLevel) => {
+    setToggling(i.id);
+    try {
+      await api(`/ingredients/${i.id}`, { method: 'PATCH', body: { opnameRequired: !i.opnameRequired } });
+      toast(`${i.name}: ${i.opnameRequired ? 'opsional' : 'wajib'} saat opname`);
+      reload();
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    } finally {
+      setToggling('');
+    }
+  };
 
   return (
     <>
@@ -79,14 +97,17 @@ function StockLevels() {
           onChange={setStation}
           options={[{ value: 'all' as const, label: 'Semua lokasi', count: found.length }, ...(['bar', 'kitchen', 'umum'] as Station[]).map((st) => ({ value: st, label: STATION_LABEL[st], count: found.filter((i) => i.station === st).length }))]}
         />
-        <span className="text-sm text-fg-muted">Nilai stok ± {formatRupiah(value)}</span>
+        <span className="text-sm text-fg-muted">
+          <ClipboardCheck className="mr-1 inline size-4 align-[-3px]" />
+          {requiredCount} bahan wajib opname · nilai stok ± {formatRupiah(value)}
+        </span>
       </div>
       <ErrorNote>{error}</ErrorNote>
       {loading && !data && <Spinner className="mx-auto my-10" />}
       {data && !list.length && <Empty title={data.length ? 'Tidak ada bahan yang cocok' : 'Belum ada bahan'} />}
       {list.length > 0 && (
         <div className="overflow-x-auto rounded-2xl border border-line bg-surface">
-          <table className="w-full min-w-[720px] text-sm">
+          <table className="w-full min-w-[820px] text-sm">
             <thead className="bg-surface-2 text-left text-fg-muted">
               <tr>
                 <th className="px-3 py-2">Bahan</th>
@@ -95,6 +116,7 @@ function StockLevels() {
                 <th className="px-3 py-2 text-right">Pakai/hari</th>
                 <th className="px-3 py-2 text-right">Habis dalam</th>
                 <th className="px-3 py-2">Status</th>
+                <th className="px-3 py-2" title="Ketuk untuk mengubah">Opname</th>
                 <th className="px-3 py-2 text-right">Aksi</th>
               </tr>
             </thead>
@@ -117,6 +139,21 @@ function StockLevels() {
                   <td className="px-3 py-2 text-right tabular">{i.daysLeft === null ? '-' : `± ${i.daysLeft} hari`}</td>
                   <td className="px-3 py-2">
                     {i.active ? <Badge tone={i.status === 'aman' ? 'green' : i.status === 'menipis' ? 'amber' : 'red'}>{i.status}</Badge> : <span className="text-fg-subtle">-</span>}
+                  </td>
+                  <td className="px-3 py-2">
+                    <button
+                      onClick={() => void toggleOpname(i)}
+                      disabled={toggling === i.id}
+                      aria-pressed={!!i.opnameRequired}
+                      title={i.opnameRequired ? 'Wajib dihitung saat opname. Ketuk untuk jadikan opsional.' : 'Opsional saat opname. Ketuk untuk jadikan wajib.'}
+                      className={cx(
+                        'press inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-bold transition-colors disabled:opacity-50',
+                        i.opnameRequired ? 'bg-[var(--ink)] text-white' : 'border border-dashed border-line-strong text-fg-muted hover:text-fg',
+                      )}
+                    >
+                      {i.opnameRequired ? <ClipboardCheck className="size-3.5" /> : <Circle className="size-3" />}
+                      {i.opnameRequired ? 'Wajib' : 'Opsional'}
+                    </button>
                   </td>
                   <td className="px-3 py-2">
                     <div className="flex justify-end gap-1">
@@ -165,6 +202,7 @@ function IngredientForm({ item, onClose, onSaved }: { item: StockLevel | null; o
     packSize: item?.packSize ? String(item.packSize) : '',
     containerWeight: item?.containerWeight ? String(item.containerWeight) : '',
     active: item?.active ?? true,
+    opnameRequired: item?.opnameRequired ?? false,
     initialStock: '',
   });
   const [busy, setBusy] = useState(false);
@@ -175,7 +213,7 @@ function IngredientForm({ item, onClose, onSaved }: { item: StockLevel | null; o
   const submit = async () => {
     setBusy(true);
     try {
-      const body = { name: form.name, unit: form.unit, station: form.station, minStock: num(form.minStock), costPerUnit: num(form.costPerUnit), active: form.active, tolerancePct: form.tolerancePct.trim() === '' ? null : Math.max(0, Math.min(100, num(form.tolerancePct))), packSize: Math.max(0, num(form.packSize)), containerWeight: Math.max(0, num(form.containerWeight)) };
+      const body = { name: form.name, unit: form.unit, station: form.station, minStock: num(form.minStock), costPerUnit: num(form.costPerUnit), active: form.active, tolerancePct: form.tolerancePct.trim() === '' ? null : Math.max(0, Math.min(100, num(form.tolerancePct))), packSize: Math.max(0, num(form.packSize)), containerWeight: Math.max(0, num(form.containerWeight)), opnameRequired: form.opnameRequired };
       if (item) await api(`/ingredients/${item.id}`, { method: 'PATCH', body });
       else await api('/ingredients', { method: 'POST', body: { ...body, initialStock: num(form.initialStock) || undefined } });
       toast('Bahan disimpan');
@@ -268,6 +306,9 @@ function IngredientForm({ item, onClose, onSaved }: { item: StockLevel | null; o
             {(id) => <TextInput id={id} inputMode="decimal" value={form.initialStock} onChange={(e) => set('initialStock', e.target.value)} />}
           </Field>
         )}
+        <div className="col-span-2 rounded-2xl bg-surface-2 p-3">
+          <Toggle checked={form.opnameRequired} onChange={(v) => set('opnameRequired', v)} label="Wajib dihitung saat opname" description="Opname tidak bisa disimpan sebelum bahan ini dihitung. Bila mati, bahan ini opsional dan boleh dilewati." />
+        </div>
         <div className="col-span-2">
           <Toggle checked={form.active} onChange={(v) => set('active', v)} label="Aktif" />
         </div>

@@ -151,7 +151,7 @@ async function syncLevels(): Promise<LevelRow[]> {
     `with lv as (
        select i.id, coalesce(sum(m.qty), 0)::float8 as stock, ${LEVEL_SQL} as level
        from ingredients i left join stock_movements m on m.ingredient_id = i.id
-       where i.active group by i.id
+       where i.active and i.kind = 'raw' group by i.id
      ), old as (select id, alert_level from ingredients)
      update ingredients i set alert_level = lv.level
      from lv join old on old.id = lv.id

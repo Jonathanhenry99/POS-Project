@@ -192,6 +192,23 @@ export interface Ingredient {
   packSize?: number;
   /** Berat wadah/kemasan kosong (satuan bahan), dipotong otomatis saat opname. 0 = tidak dipakai. */
   containerWeight?: number;
+  /** raw = bahan mentah (punya stok); base = bahan racikan per batch dari bahan mentah (mis. Base Kopi Susu). */
+  kind?: 'raw' | 'base';
+  /** Hasil satu batch bahan racikan, dalam satuan bahan itu (mis. 1610 ml). */
+  batchYield?: number | null;
+  /** Wajib dihitung saat stock opname; selain itu opsional. */
+  opnameRequired?: boolean;
+}
+
+/** Bahan racikan beserta resep batch-nya. */
+export interface BaseIngredient extends Ingredient {
+  kind: 'base';
+  batchYield: number;
+  /** Total biaya satu batch dari bahan penyusun. */
+  batchCost: number;
+  components: { ingredientId: string; name: string; unit: string; qty: number; costPerUnit: number; cost: number }[];
+  /** Menu yang resepnya memakai bahan racikan ini. */
+  usedIn: string[];
 }
 
 export interface Catalog {
