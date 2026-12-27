@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeVariance, type VarianceInput } from './stock-variance';
+import { analyzeVariance, opnameCheck, type VarianceInput } from './stock-variance';
 import { computeShiftSummary } from './pricing';
 import type { Order } from './types';
 
@@ -47,5 +47,25 @@ describe('rekap shift', () => {
     const comp = { ...base, discountAmount: 30000, serviceAmount: 0, total: 0, comp: { employeeId: 'u', employeeName: 'Budi', approvedById: null } } as Order;
     const s = computeShiftSummary({ openingCash: 100000, cashMovements: [] }, [base, comp]);
     expect(s).toMatchObject({ orderCount: 1, grossSales: 30000, discountTotal: 0, netSales: 31500, compCount: 1, compValue: 30000, expectedCash: 131500 });
+  });
+});
+
+describe('opnameCheck', () => {
+  const base = { usageQty: 1000, tolerancePct: 3, firstCount: false };
+  it('cocok bila selisih nol, juga pada hitungan pertama', () => {
+    expect(opnameCheck({ ...base, diff: 0 }).status).toBe('cocok');
+    expect(opnameCheck({ ...base, diff: 0, firstCount: true }).status).toBe('cocok');
+  });
+  it('hitungan pertama dengan selisih hanya jadi patokan', () => {
+    expect(opnameCheck({ ...base, diff: -500, firstCount: true }).status).toBe('patokan');
+  });
+  it('kurang di dalam toleransi pemakaian = wajar, di atasnya = hilang', () => {
+    expect(opnameCheck({ ...base, diff: -30 })).toEqual({ status: 'wajar', allowedQty: 30 });
+    expect(opnameCheck({ ...base, diff: -31 }).status).toBe('hilang');
+  });
+  it('lebih di atas toleransi = lebih; tanpa pemakaian sedikit pun selisih tidak wajar', () => {
+    expect(opnameCheck({ ...base, diff: 31 }).status).toBe('lebih');
+    expect(opnameCheck({ ...base, diff: 20 }).status).toBe('wajar');
+    expect(opnameCheck({ diff: -1, usageQty: 0, tolerancePct: 3, firstCount: false }).status).toBe('hilang');
   });
 });

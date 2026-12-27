@@ -1,12 +1,12 @@
 // Bahan baku, pergerakan stok (masuk/terbuang/koreksi), dan stock opname harian.
 import { Router } from 'express';
 import { z } from 'zod';
-import { businessDate, can, countFromBreakdown, type BaseIngredient } from '@mourden/shared';
+import { businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
 import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
 import { stockChanged } from '../notify';
-import { getIngredients, getStockLevels, getTimezone, refreshBaseCosts, round3 } from '../repo';
+import { getIngredients, getSettings, getStockLevels, getTimezone, refreshBaseCosts, round3 } from '../repo';
 
 export const inventoryRouter = Router();
 
@@ -410,18 +410,45 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
   res.status(result === 'created' ? 201 : 200).json({ ok: true, status: result, ...(await opnameDetail(id)) });
 });
 
+/**
+ * Detail satu opname beserta penilaiannya per bahan: selisih dibandingkan pemakaian tercatat (penjualan + komplimen)
+ * sejak hitungan sebelumnya bahan itu, dengan toleransi yang sama seperti laporan selisih bahan.
+ */
 async function opnameDetail(id: string) {
   const { rows: head } = await pool.query(
     `select id, station, business_date as "businessDate", user_name as "userName", note, created_at as "createdAt" from opnames where id = $1`,
     [id],
   );
   if (!head[0]) throw notFound();
-  const { rows: items } = await pool.query(
-    `select oi.ingredient_id as "ingredientId", i.name, i.unit, oi.system_qty as "systemQty", oi.counted_qty as "countedQty",
-       oi.diff, (oi.diff * oi.unit_cost)::float8 as "diffValue", oi.detail
-     from opname_items oi join ingredients i on i.id = oi.ingredient_id where oi.opname_id = $1 order by i.name`,
-    [id],
-  );
+  const [{ rows }, settings] = await Promise.all([
+    pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number }>(
+      `select oi.ingredient_id as "ingredientId", i.name, i.unit, oi.system_qty as "systemQty", oi.counted_qty as "countedQty",
+         oi.diff, (oi.diff * oi.unit_cost)::float8 as "diffValue", oi.detail, oi.unit_cost as "costPerUnit",
+         i.tolerance_pct as "tolerancePct", prev.at is null as "firstCount", coalesce(u.qty, 0)::float8 as "usageQty"
+       from opname_items oi
+       join opnames o on o.id = oi.opname_id
+       join ingredients i on i.id = oi.ingredient_id
+       left join lateral (
+         select max(o2.created_at) as at from opname_items oi2 join opnames o2 on o2.id = oi2.opname_id
+         where oi2.ingredient_id = oi.ingredient_id and o2.created_at < o.created_at
+       ) prev on true
+       left join lateral (
+         select -sum(m.qty) as qty from stock_movements m
+         where m.ingredient_id = oi.ingredient_id and m.type in ('sale', 'void') and m.created_at > prev.at and m.created_at <= o.created_at
+       ) u on true
+       where oi.opname_id = $1 order by i.name`,
+      [id],
+    ),
+    getSettings(pool),
+  ]);
+  const defaultTol = settings.stock?.tolerancePct ?? 3;
+  const items = rows.map(({ costPerUnit, ...r }) => {
+    const tolerancePct = r.tolerancePct ?? defaultTol;
+    const { status, allowedQty } = opnameCheck({ diff: r.diff, usageQty: r.usageQty, tolerancePct, firstCount: r.firstCount });
+    // Rupiah bagian yang melewati batas wajar (hanya untuk bahan yang hilang).
+    const excessValue = status === 'hilang' ? Math.round((-r.diff - allowedQty) * costPerUnit) : 0;
+    return { ...r, tolerancePct, status, allowedQty, excessValue };
+  });
   return { opname: head[0], items };
 }
 

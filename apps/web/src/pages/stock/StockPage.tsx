@@ -4,10 +4,14 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock3,
+  History,
   LogOut,
   PackageMinus,
   PackagePlus,
+  RotateCcw,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   StickyNote,
   TriangleAlert,
@@ -15,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { can, defaultStation, formatNumber, formatRupiah, formatTime, ROLE_LABEL, STATION_LABEL, type StockLevel, type Station, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
+import { can, defaultStation, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { Badge, Button, Empty, ErrorNote, Field, Modal, MoneyInput, Skeleton, TextInput, cx, inputClass } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
@@ -36,8 +40,22 @@ interface Sheet {
 }
 
 interface OpnameResult {
-  opname: { id: string; userName: string; createdAt: string };
-  items: { ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number }[];
+  opname: { id: string; userName: string; createdAt: string; note?: string };
+  items: {
+    ingredientId: string;
+    name: string;
+    unit: string;
+    systemQty: number;
+    countedQty: number;
+    diff: number;
+    diffValue: number;
+    /** Penilaian server: selisih dibandingkan pemakaian sejak hitungan sebelumnya. */
+    status: OpnameCheckStatus;
+    usageQty: number;
+    allowedQty: number;
+    tolerancePct: number;
+    excessValue: number;
+  }[];
 }
 
 type Mode = 'opname' | 'purchase' | 'waste';
@@ -172,6 +190,9 @@ function Opname() {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<OpnameResult | null>(null);
   const [reload, setReload] = useState(0);
+  // Opname hari ini sudah ada: tampilkan hasilnya dulu; formulir baru muncul bila memilih "Hitung ulang".
+  const [redo, setRedo] = useState(false);
+  const [done, setDone] = useState<OpnameResult | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'semua' | 'belum' | 'sudah'>('semua');
   const draftKey = sheet ? `mourden.opname.${station}.${sheet.businessDate}` : null;
@@ -179,19 +200,32 @@ function Opname() {
   useEffect(() => {
     setSheet(null);
     setResult(null);
+    setDone(null);
+    setRedo(false);
     setError('');
     api<Sheet>(`/opname/sheet?station=${station}`)
       .then((s) => {
         setSheet(s);
+        let draftCounts: Record<string, string> = {};
+        let draftParts: Record<string, Part> = {};
         try {
           // Draf lama hanya berisi angka per bahan; draf baru { counts, parts }.
           const draft = JSON.parse(localStorage.getItem(`mourden.opname.${station}.${s.businessDate}`) ?? '{}');
           const isNew = draft && typeof draft === 'object' && 'counts' in draft;
-          setCounts(isNew ? draft.counts ?? {} : draft);
-          setParts(isNew ? draft.parts ?? {} : {});
+          draftCounts = (isNew ? draft.counts : draft) ?? {};
+          draftParts = (isNew ? draft.parts : {}) ?? {};
         } catch {
-          setCounts({});
-          setParts({});
+          /* draf rusak: mulai kosong */
+        }
+        setCounts(draftCounts);
+        setParts(draftParts);
+        // Masih ada draf hitung ulang yang belum disimpan: langsung buka formulirnya.
+        const hasDraft = Object.values(draftCounts).some((v) => v !== '') || Object.keys(draftParts).length > 0;
+        setRedo(hasDraft);
+        if (s.doneToday) {
+          api<OpnameResult>(`/opname/${s.doneToday.id}`)
+            .then(setDone)
+            .catch((e) => setError(errorMessage(e)));
         }
       })
       .catch((e) => setError(errorMessage(e)));
@@ -291,6 +325,9 @@ function Opname() {
 
   if (result) return <OpnameResultView result={result} station={station} isOwner={isOwner} onDone={() => setReload((n) => n + 1)} />;
 
+  const showDone = !!sheet?.doneToday && !redo;
+  const verdict = done ? opnameVerdict(done) : null;
+
   return (
     <div className="flex flex-col gap-3">
       {/* Kartu tugas */}
@@ -302,15 +339,26 @@ function Opname() {
           </p>
           <p className="mt-0.5 text-lg font-extrabold tracking-tight">Opname {STATION_LABEL[station]} hari ini</p>
           {sheet?.doneToday ? (
-            <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-white/18 px-3 py-1 text-sm font-semibold">
-              <CheckCircle2 className="size-4" /> Sudah dilakukan {sheet.doneToday.userName} pukul{' '}
-              {formatTime(sheet.doneToday.createdAt, tz)}
-            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <p className="inline-flex items-center gap-1.5 rounded-full bg-white/18 px-3 py-1 text-sm font-semibold">
+                <CheckCircle2 className="size-4" /> Sudah dilakukan {sheet.doneToday.userName} pukul{' '}
+                {formatTime(sheet.doneToday.createdAt, tz)}
+              </p>
+              {redo && (
+                <button onClick={() => setRedo(false)} className="press inline-flex h-8 items-center gap-1 rounded-full bg-white px-3 text-sm font-bold text-slate-900">
+                  <History className="size-4" /> Lihat hasil
+                </button>
+              )}
+            </div>
           ) : (
             <p className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-white/18 px-3 py-1 text-sm font-semibold">
               <Clock3 className="size-4" /> Belum dikerjakan
             </p>
           )}
+          {showDone ? (
+            <HeroVerdict verdict={verdict} isOwner={isOwner} />
+          ) : (
+          <>
           <div className="mt-3 flex items-center gap-3">
             <div className="h-2.5 flex-1 overflow-hidden rounded-full bg-white/20">
               <div className="h-full rounded-full bg-white transition-all duration-500" style={{ width: `${progress * 100}%` }} />
@@ -325,6 +373,8 @@ function Opname() {
               : 'Hitung fisik setiap bahan lalu isi jumlahnya. Draf tersimpan otomatis.'}{' '}
             {!isOwner && 'Stok sistem disembunyikan supaya hitungan jujur.'}
           </p>
+          </>
+          )}
         </div>
       </section>
 
@@ -345,6 +395,10 @@ function Opname() {
         ))}
       </div>
 
+      {showDone ? (
+        <TodayOpnameView done={done} verdict={verdict} isOwner={isOwner} error={error} onRedo={() => setRedo(true)} />
+      ) : (
+      <>
       {/* Cari + filter */}
       <div className="flex gap-2">
         <label className="flex h-12 min-w-0 flex-1 items-center rounded-2xl border border-line bg-surface focus-within:border-primary focus-within:ring-4 focus-within:ring-primary/12">
@@ -469,6 +523,225 @@ function Opname() {
           </div>
         </div>
       )}
+      </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- Hasil opname hari ini
+
+interface Verdict {
+  safe: boolean;
+  counted: number;
+  match: number;
+  fine: number;
+  flagged: OpnameResult['items'];
+  more: number;
+  baseline: number;
+  diffCount: number;
+  /** Rupiah bagian kurang yang melewati batas wajar. */
+  excessValue: number;
+  /** Total nilai selisih (minus = kurang). */
+  diffValue: number;
+}
+
+function opnameVerdict(r: OpnameResult): Verdict {
+  const by = (s: OpnameCheckStatus) => r.items.filter((i) => i.status === s);
+  const flagged = by('hilang');
+  return {
+    safe: flagged.length === 0,
+    counted: r.items.length,
+    match: by('cocok').length,
+    fine: by('wajar').length,
+    flagged,
+    more: by('lebih').length,
+    baseline: by('patokan').length,
+    diffCount: r.items.filter((i) => i.diff !== 0).length,
+    excessValue: flagged.reduce((n, i) => n + i.excessValue, 0),
+    diffValue: r.items.reduce((n, i) => n + i.diffValue, 0),
+  };
+}
+
+/** Pengganti progress bar di kartu atas setelah opname hari ini selesai. */
+function HeroVerdict({ verdict, isOwner }: { verdict: Verdict | null; isOwner: boolean }) {
+  if (!verdict) return <div className="mt-3 h-[60px] animate-pulse rounded-2xl bg-white/10" />;
+  // Karyawan hanya melihat ringkasan; penilaian aman/perlu dicek (dan batasnya) untuk owner.
+  if (!isOwner)
+    return (
+      <p className="mt-3 rounded-2xl bg-white/10 px-3.5 py-3 text-sm text-white/85">
+        {verdict.counted} bahan dihitung · {verdict.counted - verdict.diffCount} cocok · {verdict.diffCount} ada selisih. Terima kasih!
+      </p>
+    );
+  return (
+    <div className="animate-rise mt-3 flex items-center gap-3 rounded-2xl bg-white/10 p-3 ring-1 ring-white/15">
+      <span className={cx('grid size-11 shrink-0 place-items-center rounded-xl text-white', verdict.safe ? 'bg-grad-success' : 'bg-grad-danger')}>
+        {verdict.safe ? <ShieldCheck className="size-6" /> : <ShieldAlert className="size-6" />}
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="text-lg leading-tight font-extrabold">{verdict.safe ? 'Aman' : 'Perlu dicek'}</p>
+        <p className="mt-0.5 text-xs text-white/75">
+          {verdict.safe
+            ? verdict.diffCount
+              ? 'Selisih masih dalam batas wajar pemakaian.'
+              : 'Semua hitungan cocok dengan sistem.'
+            : `${verdict.flagged.length} bahan kurang melebihi batas wajar (± ${formatRupiah(verdict.excessValue)})`}
+        </p>
+      </div>
+      <span className="shrink-0 text-right">
+        <span className="block text-[10px] font-bold tracking-wider text-white/60 uppercase">Selisih</span>
+        <span className="block font-extrabold tabular">{formatRupiah(verdict.diffValue)}</span>
+      </span>
+    </div>
+  );
+}
+
+const CHECK_TONE: Record<OpnameCheckStatus, { pill: string; dot: string }> = {
+  hilang: { pill: 'bg-danger/12 text-danger', dot: 'var(--danger)' },
+  lebih: { pill: 'bg-[#3b6fd4]/12 text-[#2f5bea]', dot: '#3b6fd4' },
+  wajar: { pill: 'bg-warning/15 text-[#a16207]', dot: 'var(--warning)' },
+  patokan: { pill: 'bg-surface-3 text-fg-muted', dot: 'var(--line-strong)' },
+  cocok: { pill: 'bg-success/12 text-success', dot: 'var(--success)' },
+};
+const CHECK_RANK: Record<OpnameCheckStatus, number> = { hilang: 0, lebih: 1, wajar: 2, patokan: 3, cocok: 4 };
+
+function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: OpnameResult | null; verdict: Verdict | null; isOwner: boolean; error: string; onRedo: () => void }) {
+  const [showAll, setShowAll] = useState(false);
+  if (error) return <ErrorNote>{error}</ErrorNote>;
+  if (!done || !verdict)
+    return (
+      <div className="flex flex-col gap-2">
+        {[0, 1, 2].map((i) => (
+          <Skeleton key={i} className="h-[72px]" />
+        ))}
+      </div>
+    );
+  const sorted = [...done.items].sort((a, b) => CHECK_RANK[a.status] - CHECK_RANK[b.status] || a.diffValue - b.diffValue || a.name.localeCompare(b.name));
+  // Bahan yang cocok persis disembunyikan dulu supaya yang perlu perhatian langsung terlihat.
+  const attention = sorted.filter((i) => i.status !== 'cocok');
+  const list = showAll || !attention.length ? sorted : attention;
+  const staffList = sorted.filter((i) => i.diff !== 0);
+  return (
+    <div className="flex flex-col gap-3">
+      {isOwner ? (
+        <div className="grid grid-cols-3 gap-2">
+          <Stat label="Cocok" value={String(verdict.match)} tone="good" />
+          <Stat label="Wajar" value={String(verdict.fine + verdict.baseline)} tone="good" />
+          <Stat label="Perlu dicek" value={String(verdict.flagged.length)} tone={verdict.flagged.length ? 'warn' : 'good'} />
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          <Stat label="Cocok" value={String(verdict.counted - verdict.diffCount)} tone="good" />
+          <Stat label="Ada selisih" value={String(verdict.diffCount)} tone={verdict.diffCount ? 'warn' : 'good'} />
+        </div>
+      )}
+
+      {isOwner ? (
+        <section className="rounded-3xl border border-line bg-surface p-2 shadow-card">
+          <ul className="divide-y divide-line">
+            {list.map((i, idx) => (
+              <li key={i.ingredientId} style={{ animationDelay: `${Math.min(idx, 10) * 25}ms` }} className="animate-rise flex items-center gap-3 px-2.5 py-3">
+                <span className="size-2.5 shrink-0 rounded-full" style={{ background: CHECK_TONE[i.status].dot }} />
+                <div className="min-w-0 flex-1">
+                  <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-tight font-semibold">
+                    <span className="min-w-0">{i.name}</span>
+                    <span className={cx('rounded-full px-2 py-px text-[10px] font-bold tracking-wide uppercase', CHECK_TONE[i.status].pill)}>{OPNAME_CHECK_LABEL[i.status]}</span>
+                  </p>
+                  <p className="mt-0.5 text-xs text-fg-muted tabular">
+                    Sistem {formatNumber(i.systemQty)} → dihitung {formatNumber(i.countedQty)} {i.unit}
+                  </p>
+                  {(i.status === 'hilang' || i.status === 'wajar' || i.status === 'lebih') && (
+                    <p className="text-xs text-fg-subtle tabular">
+                      {i.usageQty > 0 ? `Terpakai ${formatNumber(i.usageQty)} ${i.unit} sejak hitungan lalu · batas wajar ±${formatNumber(i.allowedQty)} ${i.unit} (${formatNumber(i.tolerancePct)}%)` : 'Tidak ada penjualan sejak hitungan lalu'}
+                    </p>
+                  )}
+                  {i.status === 'lebih' && <p className="text-xs text-fg-subtle">Fisik lebih banyak: cek barang masuk yang belum dicatat atau takaran resep.</p>}
+                </div>
+                <span className="shrink-0 text-right">
+                  {i.diff === 0 ? (
+                    <Check className="ml-auto size-5 text-success" />
+                  ) : (
+                    <>
+                      <span className={cx('block rounded-lg px-2 py-0.5 text-sm font-bold tabular', i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
+                        {i.diff > 0 ? '+' : ''}
+                        {formatNumber(i.diff)} {i.unit}
+                      </span>
+                      <span className="mt-0.5 block text-xs text-fg-muted tabular">{formatRupiah(i.diffValue)}</span>
+                    </>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {attention.length > 0 && verdict.match > 0 && (
+            <button onClick={() => setShowAll((v) => !v)} className="press mt-1 w-full rounded-2xl py-2.5 text-sm font-semibold text-fg-muted hover:bg-surface-2 hover:text-fg">
+              {showAll ? 'Sembunyikan yang cocok' : `Tampilkan ${verdict.match} bahan yang cocok`}
+            </button>
+          )}
+        </section>
+      ) : staffList.length > 0 ? (
+        <section className="rounded-3xl border border-line bg-surface p-4 shadow-card">
+          <p className="mb-2 flex items-center gap-2 font-bold">
+            <TriangleAlert className="size-5 text-warning" /> Bahan dengan selisih
+          </p>
+          <ul className="divide-y divide-line">
+            {staffList.map((i) => (
+              <li key={i.ingredientId} className="flex items-center justify-between gap-3 py-2.5">
+                <span className="min-w-0">
+                  <span className="block font-semibold">{i.name}</span>
+                  <span className="text-xs text-fg-muted">
+                    Dihitung {formatNumber(i.countedQty)} {i.unit}
+                  </span>
+                </span>
+                <span className={cx('rounded-lg px-2.5 py-1 text-sm font-bold tabular', i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
+                  {i.diff > 0 ? '+' : ''}
+                  {formatNumber(i.diff)} {i.unit}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : (
+        <p className="flex items-center justify-center gap-2 rounded-2xl bg-success/10 p-3 font-semibold text-success">
+          <Sparkles className="size-5" /> Semua cocok dengan sistem.
+        </p>
+      )}
+
+      {isOwner && verdict.more > 0 && (
+        <p className="flex items-start gap-2 rounded-2xl border border-[#3b6fd4]/25 bg-[#3b6fd4]/6 px-3.5 py-2.5 text-xs text-fg-muted">
+          <PackagePlus className="mt-px size-4 shrink-0 text-[#2f5bea]" />
+          <span>
+            <b className="text-fg">{verdict.more} bahan lebih banyak dari sistem.</b> Bukan kehilangan, tetapi biasanya ada barang masuk yang belum dicatat atau takaran resep lebih besar dari kenyataan (HPP jadi terlalu tinggi).
+          </span>
+        </p>
+      )}
+
+      {isOwner && verdict.baseline > 0 && (
+        <p className="flex items-start gap-2 rounded-2xl border border-line bg-surface-2 px-3.5 py-2.5 text-xs text-fg-muted">
+          <Sparkles className="mt-px size-4 shrink-0 text-primary" />
+          <span>
+            <b className="text-fg">{verdict.baseline} bahan baru pertama kali dihitung</b>, jadi belum ada pembanding. Hitungan ini menjadi patokan; penilaian aman/tidaknya mulai dari opname berikutnya.
+          </span>
+        </p>
+      )}
+
+      {done.opname.note && (
+        <p className="flex items-start gap-2 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-sm">
+          <StickyNote className="mt-0.5 size-4 shrink-0 text-fg-muted" />
+          <span className="min-w-0">{done.opname.note}</span>
+        </p>
+      )}
+
+      <div className="sticky bottom-0 z-10 -mx-4 -mb-4 flex gap-2 border-t border-line bg-surface/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur">
+        {isOwner && (
+          <Link to="/admin/stok?tab=opname" className="press flex h-14 shrink-0 items-center gap-2 rounded-2xl border border-line px-4 font-semibold text-fg-muted hover:text-fg">
+            <History className="size-5" /> Riwayat
+          </Link>
+        )}
+        <Button size="lg" variant="outline" className="flex-1" icon={<RotateCcw className="size-5" />} onClick={onRedo}>
+          Hitung ulang
+        </Button>
+      </div>
     </div>
   );
 }

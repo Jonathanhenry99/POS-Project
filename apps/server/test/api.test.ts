@@ -1877,6 +1877,34 @@ describe('bahan racikan (base) & wajib opname', () => {
   });
 });
 
+describe('penilaian opname', () => {
+  it('per bahan: pertama kali = patokan, selisih dalam toleransi pemakaian = wajar, di atasnya = perlu dicek', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const id = (await request(app).post('/api/ingredients').set(H).send({ name: 'Susu Nilai Opname', unit: 'ml', station: 'umum', minStock: 0, costPerUnit: 10, tolerancePct: 3, initialStock: 5000 }).expect(201)).body.id as string;
+    const sheet = (await request(app).get('/api/opname/sheet?station=umum').set(H).expect(200)).body;
+    const others = sheet.items.filter((x: { opnameRequired: boolean; id: string }) => x.opnameRequired && x.id !== id).map((x: { id: string; stock: number }) => ({ ingredientId: x.id, countedQty: x.stock }));
+    const opname = async (counted: number) => {
+      const res = await request(app).put(`/api/opname/${randomUUID()}`).set(H).send({ station: 'umum', items: [{ ingredientId: id, countedQty: counted }, ...others] }).expect(201);
+      return res.body.items.find((x: { ingredientId: string }) => x.ingredientId === id);
+    };
+    const sell = (qty: number) => pool.query("insert into stock_movements (ingredient_id, qty, type) values ($1, $2, 'sale')", [id, -qty]);
+
+    // Hitungan pertama: belum ada pembanding.
+    expect(await opname(4900)).toMatchObject({ diff: -100, status: 'patokan', firstCount: true });
+    // Terpakai 1000 ml, toleransi bahan 3% = 30 ml: kurang 20 ml masih wajar.
+    await sell(1000);
+    expect(await opname(3880)).toMatchObject({ diff: -20, usageQty: 1000, allowedQty: 30, status: 'wajar', excessValue: 0 });
+    // Terpakai lagi 1000 ml tetapi kurang 80 ml: 50 ml di atas batas = Rp 500.
+    await sell(1000);
+    const bad = await opname(2800);
+    expect(bad).toMatchObject({ diff: -80, usageQty: 1000, status: 'hilang', excessValue: 500 });
+    // Detail yang sama bisa dibuka lagi kemudian (mis. dari halaman Stok setelah opname selesai).
+    const ops = (await request(app).get('/api/opname?from=2000-01-01&to=2100-01-01').set(H).expect(200)).body as { id: string; station: string }[];
+    const detail = (await request(app).get(`/api/opname/${ops.find((o) => o.station === 'umum')!.id}`).set(H).expect(200)).body;
+    expect(detail.items.find((x: { ingredientId: string }) => x.ingredientId === id)).toMatchObject({ status: 'hilang' });
+  });
+});
+
 describe('pemeriksaan resep', () => {
   it('menandai stok terpotong dua kali (base + penyusunnya), bahan tanpa harga, dan bahan nonaktif di resep', async () => {
     const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };

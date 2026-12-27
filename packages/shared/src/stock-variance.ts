@@ -92,3 +92,39 @@ export function analyzeVariance(inputs: VarianceInput[], defaultTolerancePct: nu
     },
   };
 }
+
+// ---------- Penilaian satu opname ----------
+
+/**
+ * Status satu bahan pada satu opname:
+ * - cocok: hitungan sama persis dengan sistem.
+ * - wajar: selisih masih di dalam toleransi pemakaian sejak hitungan sebelumnya.
+ * - hilang: bahan kurang melebihi toleransi (perlu ditanyakan).
+ * - lebih: fisik lebih banyak dari sistem melebihi toleransi (biasanya barang masuk belum dicatat atau takaran resep terlalu besar).
+ * - patokan: bahan ini baru pertama kali dihitung, jadi belum ada pembanding; hitungan ini jadi titik awal.
+ */
+export type OpnameCheckStatus = 'cocok' | 'wajar' | 'hilang' | 'lebih' | 'patokan';
+
+export const OPNAME_CHECK_LABEL: Record<OpnameCheckStatus, string> = { cocok: 'Cocok', wajar: 'Wajar', hilang: 'Perlu dicek', lebih: 'Lebih', patokan: 'Patokan awal' };
+
+export interface OpnameCheckInput {
+  /** Hitung fisik - sistem. Negatif = bahan kurang. */
+  diff: number;
+  /** Pemakaian tercatat (penjualan + komplimen) sejak hitungan sebelumnya bahan ini. */
+  usageQty: number;
+  /** Toleransi efektif (%) dari pemakaian. */
+  tolerancePct: number;
+  /** Belum pernah dihitung sebelumnya. */
+  firstCount: boolean;
+}
+
+export function opnameCheck({ diff, usageQty, tolerancePct, firstCount }: OpnameCheckInput): { status: OpnameCheckStatus; allowedQty: number } {
+  const allowedQty = round((Math.max(0, usageQty) * Math.max(0, tolerancePct)) / 100);
+  if (Math.abs(diff) < 1e-9) return { status: 'cocok', allowedQty };
+  if (firstCount) return { status: 'patokan', allowedQty };
+  const unexplained = -diff;
+  // Sedikit di atas batas karena pembulatan timbangan tidak dihitung bermasalah.
+  if (unexplained > allowedQty + 1e-6) return { status: 'hilang', allowedQty };
+  if (unexplained < -allowedQty - 1e-6) return { status: 'lebih', allowedQty };
+  return { status: 'wajar', allowedQty };
+}

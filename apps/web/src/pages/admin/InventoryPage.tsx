@@ -1,6 +1,7 @@
 import { Circle, ClipboardCheck, PackageMinus, PackagePlus, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import { formatDateTime, formatNumber, formatRupiah, STATION_LABEL, type StockLevel, type Station } from '@mourden/shared';
+import { useSearchParams } from 'react-router';
+import { formatDateTime, formatNumber, formatRupiah, OPNAME_CHECK_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { SearchSelect } from '../../components/SearchSelect';
 import { Badge, Button, DeleteButton, Empty, ErrorNote, Field, Modal, MoneyInput, Segmented, Spinner, TextInput, Toggle, cx, inputClass } from '../../components/ui';
@@ -23,7 +24,10 @@ const TYPE_LABEL: Record<string, string> = {
 };
 
 export function InventoryPage() {
-  const [tab, setTab] = useState<'stok' | 'racikan' | 'riwayat' | 'opname'>('stok');
+  // ?tab=opname dari tombol "Riwayat" di halaman Stok langsung membuka riwayat opname.
+  const [params] = useSearchParams();
+  const initial = params.get('tab');
+  const [tab, setTab] = useState<'stok' | 'racikan' | 'riwayat' | 'opname'>(initial === 'opname' || initial === 'racikan' || initial === 'riwayat' ? initial : 'stok');
   return (
     <div className="p-4">
       <PageHeader title="Stok bahan" subtitle="Stok berkurang otomatis dari penjualan sesuai resep" />
@@ -452,8 +456,10 @@ interface OpnameRow {
 }
 
 interface OpnameDetail {
-  items: { ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: { sealed: number; gross: number; containers: number; packSize: number; tare: number } | null }[];
+  items: { ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; status?: OpnameCheckStatus; allowedQty?: number; detail: { sealed: number; gross: number; containers: number; packSize: number; tare: number } | null }[];
 }
+
+const CHECK_BADGE: Record<OpnameCheckStatus, 'red' | 'amber' | 'green' | 'blue' | 'stone'> = { hilang: 'red', wajar: 'amber', lebih: 'blue', patokan: 'stone', cocok: 'green' };
 
 function OpnameHistory() {
   const [range, setRange] = useState({ from: addDays(today(), -6), to: today() });
@@ -511,6 +517,7 @@ function OpnameHistory() {
                   <th className="py-1 text-right">Sistem</th>
                   <th className="py-1 text-right">Hitung</th>
                   <th className="py-1 text-right">Selisih</th>
+                  <th className="py-1 pl-2 text-right">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
@@ -529,6 +536,9 @@ function OpnameHistory() {
                     <td className={cx('py-2 text-right font-semibold tabular', i.diff < 0 ? 'text-danger' : i.diff > 0 ? 'text-success' : 'text-fg-subtle')}>
                       {i.diff > 0 ? '+' : ''}
                       {formatNumber(i.diff)} {i.unit}
+                    </td>
+                    <td className="py-2 pl-2 text-right whitespace-nowrap" title={i.status && i.allowedQty !== undefined && i.status !== 'cocok' && i.status !== 'patokan' ? `Batas wajar ±${formatNumber(i.allowedQty)} ${i.unit}` : undefined}>
+                      {i.status && <Badge tone={CHECK_BADGE[i.status]} className={i.status === 'lebih' ? 'bg-[#3b6fd4]/12! text-[#2f5bea]!' : undefined}>{OPNAME_CHECK_LABEL[i.status]}</Badge>}
                     </td>
                   </tr>
                 ))}
