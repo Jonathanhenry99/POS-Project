@@ -295,7 +295,7 @@ function IngredientForm({ item, onClose, onSaved }: { item: StockLevel | null; o
             <Field label={`Isi bersih per kemasan (${form.unit || 'satuan'})`} hint="Mis. susu 946. Kosongkan bila tidak dihitung per kemasan.">
               {(id) => <TextInput id={id} inputMode="decimal" placeholder="Tidak dipakai" value={form.packSize} onChange={(e) => set('packSize', e.target.value)} />}
             </Field>
-            <Field label={`Berat wadah kosong (${form.unit || 'satuan'})`} hint="Mis. karton susu 30, toples beans 350.">
+            <Field label="Berat kotak/wadah kosong (gr)" hint="Timbang 1 kotak kosong. Mis. karton susu ± 30, toples beans 350.">
               {(id) => <TextInput id={id} inputMode="decimal" placeholder="Tidak dipotong" value={form.containerWeight} onChange={(e) => set('containerWeight', e.target.value)} />}
             </Field>
           </div>

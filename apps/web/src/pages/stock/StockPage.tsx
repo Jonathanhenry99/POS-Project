@@ -782,7 +782,11 @@ function PackedItem({ item: i, part, result, done, isOwner, onChange }: { item: 
   const cfg = packagingOf(i);
   const sealed = parseFloat(part.sealed) || 0;
   const gross = parseFloat(part.gross) || 0;
-  const formula = [sealed > 0 && cfg.packSize > 0 ? `${formatNumber(sealed)} × ${formatNumber(cfg.packSize)}` : '', gross > 0 ? (result.tare > 0 ? `(${formatNumber(gross)} − ${formatNumber(result.tare)} wadah)` : formatNumber(gross)) : ''].filter(Boolean).join(' + ');
+  // Bahan terbuka yang ditimbang bersama kotaknya: timbangan menunjukkan gram (bahan cair 1 gr dianggap 1 ml).
+  const weighed = cfg.containerWeight > 0;
+  const [manyOpen, setManyOpen] = useState(false);
+  const showContainers = weighed && (manyOpen || (parseFloat(part.containers) || 1) > 1);
+  const formula = [sealed > 0 && cfg.packSize > 0 ? `${formatNumber(sealed)} × ${formatNumber(cfg.packSize)}` : '', gross > 0 ? (result.tare > 0 ? `(${formatNumber(gross)} − ${formatNumber(result.tare)} kotak)` : formatNumber(gross)) : ''].filter(Boolean).join(' + ');
   return (
     <li className={cx('animate-rise flex flex-col gap-3 rounded-2xl border-2 bg-surface p-3 transition-colors', result.error && done ? 'border-danger/50' : done ? 'border-success/50 bg-success/5' : 'border-transparent shadow-card')}>
       <div className="flex items-center gap-3">
@@ -795,9 +799,9 @@ function PackedItem({ item: i, part, result, done, isOwner, onChange }: { item: 
             {i.opnameRequired && !done && <span className="ml-1.5 rounded-full bg-danger/12 px-1.5 py-px align-[2px] text-[10px] font-bold text-danger">WAJIB</span>}
           </p>
           <p className="mt-0.5 text-xs text-fg-muted">
-            {cfg.packSize > 0 && <>1 kemasan = {formatNumber(cfg.packSize)} {i.unit}</>}
+            {cfg.packSize > 0 && <>1 segel = {formatNumber(cfg.packSize)} {i.unit}</>}
             {cfg.packSize > 0 && cfg.containerWeight > 0 && ' · '}
-            {cfg.containerWeight > 0 && <>wadah {formatNumber(cfg.containerWeight)} {i.unit}</>}
+            {cfg.containerWeight > 0 && <>kotak kosong {formatNumber(cfg.containerWeight)} gr</>}
             {isOwner && <> · sistem {formatNumber(i.stock)}</>}
           </p>
         </div>
@@ -808,11 +812,18 @@ function PackedItem({ item: i, part, result, done, isOwner, onChange }: { item: 
           </p>
         )}
       </div>
-      <div className={cx('grid gap-2', cfg.packSize > 0 && cfg.containerWeight > 0 ? 'grid-cols-[1.1fr_1.3fr_0.7fr]' : cfg.containerWeight > 0 ? 'grid-cols-[1.6fr_1fr]' : 'grid-cols-2')}>
-        {cfg.packSize > 0 && <PartInput label="Masih segel" suffix="pak" value={part.sealed} onChange={(v) => onChange('sealed', v)} name={`Kemasan segel ${i.name}`} />}
-        <PartInput label={cfg.containerWeight > 0 ? 'Terbuka + wadah' : 'Yang terbuka'} suffix={i.unit} value={part.gross} onChange={(v) => onChange('gross', v)} name={`Berat terbuka ${i.name}`} />
-        {cfg.containerWeight > 0 && <PartInput label="Jml wadah" suffix="" placeholder="1" value={part.containers} onChange={(v) => onChange('containers', v)} name={`Jumlah wadah ${i.name}`} />}
+      {/* Dua kolom: jumlah segel + timbangan yang terbuka BERSAMA kotaknya. Kotak terbuka dianggap 1; bila lebih,
+          barista bisa menambah jumlahnya supaya berat semua kotak ikut dipotong. */}
+      <div className={cx('grid gap-2', showContainers ? 'grid-cols-[1fr_1.25fr_0.7fr]' : 'grid-cols-2')}>
+        {cfg.packSize > 0 && <PartInput label="Masih segel" suffix="pcs" value={part.sealed} onChange={(v) => onChange('sealed', v)} name={`Kemasan segel ${i.name}`} />}
+        <PartInput label={cfg.containerWeight > 0 ? 'Terbuka (timbang + kotak)' : 'Yang terbuka'} suffix={weighed ? 'gr' : i.unit} value={part.gross} onChange={(v) => onChange('gross', v)} name={`Berat terbuka ${i.name}`} />
+        {showContainers && <PartInput label="Kotak terbuka" suffix="" placeholder="1" value={part.containers} onChange={(v) => onChange('containers', v)} name={`Jumlah wadah ${i.name}`} />}
       </div>
+      {cfg.containerWeight > 0 && !showContainers && (
+        <button type="button" onClick={() => setManyOpen(true)} className="-mt-1 self-start text-xs font-semibold text-fg-muted underline decoration-dotted underline-offset-4 hover:text-fg">
+          Lebih dari 1 kotak terbuka ditimbang bersama?
+        </button>
+      )}
       {done && (result.error ? <p className="text-sm font-semibold text-danger">{result.error}</p> : formula && <p className="text-xs text-fg-muted tabular">{formula} = <b className="text-fg">{formatNumber(result.qty)} {i.unit}</b></p>)}
     </li>
   );
