@@ -8,6 +8,7 @@ import { pool, setPool } from '../src/db';
 import { migrate } from '../src/migrate';
 import { drainNotifications, setTransport } from '../src/notify';
 import { setPushSender } from '../src/push';
+import { closingMessage, type ClosingInput } from '../src/closing';
 import { seed } from '../src/seed';
 
 const app = createApp();
@@ -627,6 +628,11 @@ describe('hari usaha dan arsip terminal kasir', () => {
   });
 
   it('tutup hari dan retry idempotent; shift/hari tertutup tidak dibuka kembali', async () => {
+    const pushed: { title: string; body: string; url: string }[] = [];
+    setPushSender(async (_to, payload) => {
+      pushed.push(JSON.parse(payload));
+      return { ok: true };
+    });
     const day = buildDay(); const base = buildShift(day);
     await request(app).put(`/api/business-days/${day.id}`).set(asDevice('kasir')).send(day).expect(200);
     await request(app).put(`/api/shifts/${base.id}`).set(asDevice('kasir')).send(base).expect(200);
@@ -634,8 +640,19 @@ describe('hari usaha dan arsip terminal kasir', () => {
     await request(app).put(`/api/shifts/${base.id}`).set(asDevice('kasir')).send(shift).expect(200);
     const closed = closedDay(day, shift);
     await request(app).put(`/api/business-days/${day.id}`).set(asDevice('kasir')).send(closed).expect(200);
+    await drainNotifications();
+    // Ringkasan tutup toko ke HP owner, sekali saja.
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0].title).toMatch(/Tutup toko Sel, 6 Okt/);
+    expect(pushed[0].body).toMatch(/^Rp 0 · 0 transaksi\. Kas sesuai\./);
     const retry = await request(app).put(`/api/business-days/${day.id}`).set(asDevice('kasir')).send({ ...closed, closingNote: 'Jangan menulis ulang' });
     expect(retry.body.status).toBe('closed-unchanged');
+    await drainNotifications();
+    expect(pushed).toHaveLength(1);
+    // Contoh dari Pengaturan memakai Tutup hari terakhir dan ditandai contoh.
+    await request(app).post('/api/push/test').set(asOwner()).send({ kind: 'closing' }).expect(200);
+    expect(pushed[1]).toMatchObject({ title: expect.stringMatching(/Tutup toko Sel, 6 Okt.*\(contoh\)$/), body: pushed[0].body });
+    setPushSender(null);
     await request(app).put(`/api/business-days/${day.id}`).set(asDevice('kasir')).send(day).expect(200);
     const result = await pool.query('select payload from business_days where id=$1', [day.id]);
     expect(result.rows[0].payload.closedAt).toBe(closed.closedAt);
@@ -2118,5 +2135,49 @@ describe('hitungan karyawan yang janggal ditahan', () => {
     await request(app).post(`/api/opname/${inflated.opId}/resolve`).set(H).send({ action: 'approve' }).expect(400);
     expect(await stock()).toBe(880);
     setPushSender(null);
+  });
+});
+
+describe('isi notifikasi tutup toko', () => {
+  const base: ClosingInput = {
+    businessDate: '2026-12-28',
+    netSales: 3450000,
+    orderCount: 128,
+    voidCount: 0,
+    cash: { counted: true, diff: 0 },
+    edc: [],
+    stations: [
+      { station: 'bar', done: true, kurang: 0, kurangValue: 0, lebih: 0, held: 0 },
+      { station: 'kitchen', done: true, kurang: 0, kurangValue: 0, lebih: 0, held: 0 },
+    ],
+  };
+  it('semua aman: judul tenang, ringkasan lengkap', () => {
+    expect(closingMessage(base)).toEqual({
+      title: 'Tutup toko Sen, 28 Des · semua aman',
+      body: 'Rp 3.450.000 · 128 transaksi. Kas sesuai. SO: Bar aman, Kitchen aman.',
+      url: '/admin/shift',
+      tag: 'close-2026-12-28',
+    });
+  });
+  it('masalah terpenting di depan judul; hitungan ditahan membuka persetujuan', () => {
+    const m = closingMessage({
+      ...base,
+      voidCount: 2,
+      cash: { counted: true, diff: -20000 },
+      edc: [{ method: 'qris', diff: -15000 }],
+      stations: [
+        { station: 'bar', done: true, kurang: 1, kurangValue: 30000, lebih: 0, held: 1 },
+        { station: 'kitchen', done: false, kurang: 0, kurangValue: 0, lebih: 0, held: 0 },
+      ],
+    });
+    expect(m.title).toBe('Kas kurang Rp 20.000 · Tutup toko Sen, 28 Des');
+    expect(m.body).toBe('Rp 3.450.000 · 128 transaksi (2 void). Kas kurang Rp 20.000. QRIS kurang Rp 15.000. SO: Bar 1 ditahan, 1 kurang, Kitchen belum.');
+    expect(m.url).toBe('/stok?station=bar&cek=1');
+  });
+  it('kas sesuai tapi SO belum dilakukan', () => {
+    const m = closingMessage({ ...base, stations: [{ station: 'bar', done: false, kurang: 0, kurangValue: 0, lebih: 0, held: 0 }] });
+    expect(m.title).toBe('SO Bar belum · Tutup toko Sen, 28 Des');
+    expect(m.url).toBe('/admin/stok?tab=opname');
+    expect(closingMessage({ ...base, cash: { counted: false, diff: 0 }, stations: [] }).body).toBe('Rp 3.450.000 · 128 transaksi. Kas tidak dihitung.');
   });
 });

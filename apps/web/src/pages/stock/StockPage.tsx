@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
-import { businessDate, can, defaultStation, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, baseEquivalents, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
+import { businessDate, can, defaultStation, storeDate, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, baseEquivalents, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { Badge, Button, Empty, ErrorNote, Field, Modal, MoneyInput, Skeleton, TextInput, cx, inputClass } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
@@ -794,7 +794,7 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: {
   const staffList = sorted.filter((i) => i.diff !== 0);
   // Hitungan lain di hari yang sama yang menjadi pembanding (mis. hitungan karyawan yang lalu dihitung ulang owner).
   const sameDayPrev = isOwner
-    ? [...new Map(done.items.filter((i) => i.prevId && i.prevAt && i.prevBy !== done.opname.userName && businessDate(i.prevAt, tz) === businessDate(done.opname.createdAt, tz)).map((i) => [i.prevId!, { id: i.prevId!, by: i.prevBy ?? '', at: i.prevAt! }])).values()]
+    ? [...new Map(done.items.filter((i) => i.prevId && i.prevAt && i.prevBy !== done.opname.userName && storeDate(i.prevAt, tz) === storeDate(done.opname.createdAt, tz)).map((i) => [i.prevId!, { id: i.prevId!, by: i.prevBy ?? '', at: i.prevAt! }])).values()]
     : [];
   const cancelPrev = async (p: { id: string; by: string; at: string }) => {
     const label = `${p.by} ${formatTime(p.at, tz)}`;
@@ -1366,7 +1366,8 @@ function ApprovalPanel({ pending, focus, onFocused, onChanged }: { pending: NonN
 
 /** Jam hitungan pembanding; bila bukan hari yang sama: "kemarin 22:49" atau "26/12 22:49". */
 function whenLabel(at: string, ref: string, tz: string) {
-  const days = Math.round((Date.parse(businessDate(ref, tz)) - Date.parse(businessDate(at, tz))) / 86_400_000);
+  // Dibandingkan per hari toko: hitungan 22.40 dan 00.30 di malam yang sama tidak disebut "kemarin".
+  const days = Math.round((Date.parse(storeDate(ref, tz)) - Date.parse(storeDate(at, tz))) / 86_400_000);
   const time = formatTime(at, tz);
   if (days === 0) return time;
   if (days === 1) return `kemarin ${time}`;

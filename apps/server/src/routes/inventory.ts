@@ -1,7 +1,7 @@
 // Bahan baku, pergerakan stok (masuk/terbuang/koreksi), dan stock opname harian.
 import { Router } from 'express';
 import { z } from 'zod';
-import { STATION_LABEL, baseEquivalents, businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
+import { STATION_LABEL, baseEquivalents, can, storeDate, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
 import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { HttpError, badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
@@ -355,7 +355,8 @@ async function opnameBases(db: Db, st: string): Promise<OpnameBase[]> {
 inventoryRouter.get('/opname/sheet', need('stock.opname'), async (req, res) => {
   const q = parse(z.object({ station }), req.query);
   const tz = await getTimezone(pool);
-  const today = businessDate(new Date().toISOString(), tz);
+  // Hari toko: SO lewat tengah malam (sebelum jam 05.00) masih milik hari yang sedang berjalan.
+  const today = storeDate(new Date().toISOString(), tz);
   const isOwner = can(req.auth.user!.role, 'admin');
   const [levels, last, bases, pending] = await Promise.all([
     getStockLevels(pool, { station: q.station }),
@@ -444,7 +445,7 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
     const { rows: created } = await c.query<{ created_at: string }>(
       `insert into opnames (id, station, business_date, user_id, user_name, note) values ($1,$2,$3,$4,$5,$6)
        on conflict (id) do nothing returning created_at`,
-      [id, b.station, businessDate(new Date().toISOString(), tz), user.id, user.name, b.note],
+      [id, b.station, storeDate(new Date().toISOString(), tz), user.id, user.name, b.note],
     );
     if (!created[0]) return { status: 'exists' as const, held: [] };
     // Satu stasiun cukup sekali dihitung karyawan per hari. Tanpa ini, karyawan bisa melihat selisihnya lalu
@@ -453,7 +454,7 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
       await c.query('select pg_advisory_xact_lock(hashtext($1))', [`opname:${b.station}`]);
       const { rows: prev } = await c.query<{ user_name: string }>(
         'select user_name from opnames where station = $1 and business_date = $2 and id <> $3 order by created_at desc limit 1',
-        [b.station, businessDate(new Date().toISOString(), tz), id],
+        [b.station, storeDate(new Date().toISOString(), tz), id],
       );
       if (prev[0]) throw new HttpError(409, `Opname ${STATION_LABEL[b.station]} hari ini sudah dilakukan ${prev[0].user_name}. Bila ada yang salah hitung, minta owner menghitung ulang.`);
     }
@@ -546,14 +547,14 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
  * Detail satu opname beserta penilaiannya per bahan: selisih dibandingkan pemakaian tercatat (penjualan + komplimen)
  * sejak hitungan sebelumnya bahan itu, dengan toleransi yang sama seperti laporan selisih bahan.
  */
-async function opnameDetail(id: string) {
+export async function opnameDetail(id: string) {
   const { rows: head } = await pool.query(
     `select id, station, business_date as "businessDate", user_name as "userName", note, created_at as "createdAt" from opnames where id = $1`,
     [id],
   );
   if (!head[0]) throw notFound();
   const [{ rows }, settings, bases] = await Promise.all([
-    pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number; prevAt: string | null; prevBy: string | null; prevId: string | null }>(
+    pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number; prevAt: string | null; prevBy: string | null; prevId: string | null; state: 'applied' | 'pending' | 'rejected' | 'superseded'; resolvedBy: string; resolvedAt: string | null }>(
       `select oi.ingredient_id as "ingredientId", i.name, i.unit, oi.system_qty as "systemQty", oi.counted_qty as "countedQty",
          oi.diff, (oi.diff * oi.unit_cost)::float8 as "diffValue", oi.detail, oi.unit_cost as "costPerUnit",
          i.tolerance_pct as "tolerancePct", prev.at is null as "firstCount", coalesce(u.qty, 0)::float8 as "usageQty",

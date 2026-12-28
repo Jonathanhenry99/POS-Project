@@ -1,4 +1,4 @@
-import { BellOff, BellRing, ClipboardCheck, Send, Smartphone } from 'lucide-react';
+import { BellOff, BellRing, ClipboardCheck, Send, Smartphone, Store } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { errorMessage } from '../lib/api';
 import { disablePush, enablePush, pushState, testPush, type PushState } from '../lib/push';
@@ -20,7 +20,7 @@ const HINT: Partial<Record<PushState, string>> = {
  */
 export function PushCard({ compact = false }: { compact?: boolean }) {
   const [state, setState] = useState<PushState | null>(null);
-  const [busy, setBusy] = useState<'' | 'on' | 'off' | 'test' | 'opname'>('');
+  const [busy, setBusy] = useState<'' | 'on' | 'off' | 'test' | 'opname' | 'closing'>('');
   const [hidden, setHidden] = useState(() => compact && localStorage.getItem(HIDE_KEY) === '1');
   useEffect(() => {
     pushState()
@@ -28,11 +28,11 @@ export function PushCard({ compact = false }: { compact?: boolean }) {
       .catch(() => setState('off'));
   }, []);
 
-  const run = async (kind: 'on' | 'off' | 'test' | 'opname') => {
+  const run = async (kind: 'on' | 'off' | 'test' | 'opname' | 'closing') => {
     setBusy(kind);
     try {
-      if (kind === 'test' || kind === 'opname') {
-        const sent = await testPush(kind === 'opname' ? 'opname' : 'basic');
+      if (kind === 'test' || kind === 'opname' || kind === 'closing') {
+        const sent = await testPush(kind === 'test' ? 'basic' : kind);
         toast(sent ? `Notifikasi uji dikirim ke ${sent} HP. Cek layar HP Anda.` : 'Belum ada HP yang terdaftar.', sent ? 'success' : 'error');
         return;
       }
@@ -60,8 +60,8 @@ export function PushCard({ compact = false }: { compact?: boolean }) {
           <p className="font-bold">{on ? 'Notifikasi aktif di HP ini' : 'Dapat notifikasi di HP ini'}</p>
           <p className="mt-0.5 text-sm text-fg-muted">
             {on
-              ? 'HP ini berbunyi bila hitungan opname karyawan janggal dan ditahan. Tekan notifikasinya untuk langsung ke bagian persetujuan.'
-              : 'Seperti notifikasi sosmed: muncul di HP saat hitungan opname karyawan janggal dan ditahan, tanpa perlu membuka aplikasi dulu.'}
+              ? 'HP ini diberi tahu saat toko ditutup (penjualan, kas, kondisi SO) dan bila hitungan opname karyawan janggal ditahan. Tekan notifikasinya untuk langsung ke bagian yang perlu dicek.'
+              : 'Seperti notifikasi sosmed: ringkasan saat toko ditutup (penjualan, kas sesuai atau tidak, SO aman atau tidak) dan pemberitahuan bila hitungan opname karyawan janggal, tanpa perlu membuka aplikasi.'}
           </p>
         </div>
       </div>
@@ -75,6 +75,11 @@ export function PushCard({ compact = false }: { compact?: boolean }) {
             {!compact && (
               <Button size="sm" variant="outline" icon={<ClipboardCheck className="size-4" />} loading={busy === 'opname'} onClick={() => void run('opname')}>
                 Tes notifikasi SO janggal
+              </Button>
+            )}
+            {!compact && (
+              <Button size="sm" variant="outline" icon={<Store className="size-4" />} loading={busy === 'closing'} onClick={() => void run('closing')}>
+                Tes notifikasi tutup toko
               </Button>
             )}
             <Button size="sm" variant="ghost" icon={<BellOff className="size-4" />} loading={busy === 'off'} onClick={() => void run('off')}>

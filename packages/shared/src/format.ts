@@ -49,6 +49,17 @@ export function businessDate(iso: string, timeZone: string): string {
   return `${p.year}-${p.month}-${p.day}`;
 }
 
+/** Jam pergantian hari toko. Kegiatan lewat tengah malam sebelum jam ini (mis. SO jam 00.30) masih milik hari sebelumnya. */
+export const STORE_DAY_CUTOFF_HOUR = 5;
+
+/**
+ * Tanggal hari toko (bukan tanggal kalender): SO, tutup hari dan kegiatan lain sampai jam 05.00 dini hari ikut hari
+ * sebelumnya, supaya toko yang tutup lewat tengah malam tidak "memakai" jatah hari berikutnya.
+ */
+export function storeDate(iso: string, timeZone: string): string {
+  return businessDate(new Date(Date.parse(iso) - STORE_DAY_CUTOFF_HOUR * 3_600_000).toISOString(), timeZone);
+}
+
 /**
  * Mengubah teks menjadi ASCII yang aman untuk printer thermal:
  * huruf beraksen dibuang aksennya, tanda kutip/dash khusus diganti, emoji dan karakter lain dihapus.

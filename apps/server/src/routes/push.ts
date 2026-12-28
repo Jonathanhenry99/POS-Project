@@ -4,9 +4,11 @@ import { z } from 'zod';
 import { need } from '../auth';
 import { audit, pool } from '../db';
 import { badRequest, parse } from '../http';
-import { opnameHeldMessage, pushToOwners, vapidKeys, type HeldCount } from '../push';
+import { closingInput, closingMessage } from '../closing';
+import { opnameHeldMessage, pushToOwners, vapidKeys, type HeldCount, type PushMessage } from '../push';
 import { getStockLevels } from '../repo';
-import type { Station } from '@mourden/shared';
+import { storeDate, type BusinessDay, type Station } from '@mourden/shared';
+import { getTimezone } from '../repo';
 
 export const pushRouter = Router();
 
@@ -62,12 +64,26 @@ async function sampleHeld(): Promise<{ station: Station; held: HeldCount[] }> {
  * hitungan janggal yang ditahan (ditandai "contoh", tidak ada data yang dibuat atau diubah).
  */
 pushRouter.post('/push/test', need('admin'), async (req, res) => {
-  const { kind } = parse(z.object({ kind: z.enum(['basic', 'opname']).default('basic') }), req.body ?? {});
-  let msg = { title: 'Notifikasi aktif', body: 'HP ini akan diberi tahu bila ada hitungan opname yang perlu Anda setujui.', url: '/stok?cek=1', tag: 'test' };
+  const { kind } = parse(z.object({ kind: z.enum(['basic', 'opname', 'closing']).default('basic') }), req.body ?? {});
+  let msg: PushMessage = { title: 'Notifikasi aktif', body: 'HP ini akan diberi tahu bila ada hitungan opname yang perlu Anda setujui.', url: '/stok?cek=1', tag: 'test' };
   if (kind === 'opname') {
     const sample = await sampleHeld();
     const real = opnameHeldMessage(sample.station, 'Barista', sample.held);
     msg = { ...real, title: `${real.title} (contoh)`, tag: 'test-opname' };
+  }
+  if (kind === 'closing') {
+    // Dari Tutup hari terakhir yang tersimpan; bila belum ada, angka contoh dengan kondisi SO hari ini.
+    const { rows } = await pool.query<{ payload: BusinessDay }>('select payload from business_days where closed_at is not null order by closed_at desc limit 1');
+    const last = rows[0]?.payload;
+    const input = last?.summary
+      ? await closingInput({ ...last, summary: last.summary })
+      : await closingInput({
+          id: '00000000-0000-0000-0000-000000000000',
+          businessDate: storeDate(new Date().toISOString(), await getTimezone(pool)),
+          summary: { netSales: 3450000, orderCount: 128, voidCount: 0, lastCountedCash: 850000, cashDifference: 0 } as BusinessDay['summary'] & object,
+        });
+    const real = closingMessage(input);
+    msg = { ...real, title: `${real.title} (contoh)`, tag: 'test-closing' };
   }
   const sent = await pushToOwners(msg);
   res.json({ ok: sent > 0, sent });
