@@ -75,7 +75,8 @@ export async function disablePush(): Promise<PushState> {
   return 'off';
 }
 
-export async function testPush(): Promise<number> {
-  const r = await api<{ sent: number }>('/push/test', { method: 'POST' });
+/** basic = cek HP berbunyi; opname = contoh bentuk notifikasi hitungan SO janggal (tidak mengubah data). */
+export async function testPush(kind: 'basic' | 'opname' = 'basic'): Promise<number> {
+  const r = await api<{ sent: number }>('/push/test', { method: 'POST', body: { kind } });
   return r.sent;
 }

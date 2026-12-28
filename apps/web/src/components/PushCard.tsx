@@ -1,4 +1,4 @@
-import { BellOff, BellRing, Send, Smartphone } from 'lucide-react';
+import { BellOff, BellRing, ClipboardCheck, Send, Smartphone } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { errorMessage } from '../lib/api';
 import { disablePush, enablePush, pushState, testPush, type PushState } from '../lib/push';
@@ -20,7 +20,7 @@ const HINT: Partial<Record<PushState, string>> = {
  */
 export function PushCard({ compact = false }: { compact?: boolean }) {
   const [state, setState] = useState<PushState | null>(null);
-  const [busy, setBusy] = useState<'' | 'on' | 'off' | 'test'>('');
+  const [busy, setBusy] = useState<'' | 'on' | 'off' | 'test' | 'opname'>('');
   const [hidden, setHidden] = useState(() => compact && localStorage.getItem(HIDE_KEY) === '1');
   useEffect(() => {
     pushState()
@@ -28,11 +28,11 @@ export function PushCard({ compact = false }: { compact?: boolean }) {
       .catch(() => setState('off'));
   }, []);
 
-  const run = async (kind: 'on' | 'off' | 'test') => {
+  const run = async (kind: 'on' | 'off' | 'test' | 'opname') => {
     setBusy(kind);
     try {
-      if (kind === 'test') {
-        const sent = await testPush();
+      if (kind === 'test' || kind === 'opname') {
+        const sent = await testPush(kind === 'opname' ? 'opname' : 'basic');
         toast(sent ? `Notifikasi uji dikirim ke ${sent} HP. Cek layar HP Anda.` : 'Belum ada HP yang terdaftar.', sent ? 'success' : 'error');
         return;
       }
@@ -72,6 +72,11 @@ export function PushCard({ compact = false }: { compact?: boolean }) {
             <Button size="sm" variant="outline" icon={<Send className="size-4" />} loading={busy === 'test'} onClick={() => void run('test')}>
               Kirim notifikasi uji
             </Button>
+            {!compact && (
+              <Button size="sm" variant="outline" icon={<ClipboardCheck className="size-4" />} loading={busy === 'opname'} onClick={() => void run('opname')}>
+                Tes notifikasi SO janggal
+              </Button>
+            )}
             <Button size="sm" variant="ghost" icon={<BellOff className="size-4" />} loading={busy === 'off'} onClick={() => void run('off')}>
               Matikan di HP ini
             </Button>

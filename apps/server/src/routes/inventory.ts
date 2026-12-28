@@ -6,7 +6,7 @@ import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { HttpError, badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
 import { stockChanged } from '../notify';
-import { pushToOwnersLater } from '../push';
+import { opnameHeldMessage, pushToOwnersLater } from '../push';
 import { getIngredients, getSettings, getStockLevels, getTimezone, refreshBaseCosts, round3 } from '../repo';
 
 export const inventoryRouter = Router();
@@ -538,23 +538,9 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
     return { status: 'created' as const, held };
   });
   if (result.status === 'created') await stockChanged();
-  if (result.held.length) await pushToOwnersLater(heldMessage(b.station, user.name, result.held));
+  if (result.held.length) await pushToOwnersLater(opnameHeldMessage(b.station, user.name, result.held));
   res.status(result.status === 'created' ? 201 : 200).json({ ok: true, status: result.status, ...(await opnameDetail(id)) });
 });
-
-const numId = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 });
-
-/** Isi notifikasi ke HP owner untuk hitungan karyawan yang ditahan. */
-function heldMessage(st: 'bar' | 'kitchen' | 'umum', by: string, held: { name: string; unit: string; counted: number; system: number; diff: number }[]) {
-  const lines = held.slice(0, 3).map((h) => `${h.name} ${numId.format(h.counted)} ${h.unit} (sistem ${numId.format(h.system)})`);
-  const more = held.length > 3 ? ` +${held.length - 3} lainnya` : '';
-  return {
-    title: `Opname ${STATION_LABEL[st]} perlu dicek`,
-    body: `${by} menghitung ${lines.join(', ')}${more}. Stok belum diubah. Tap untuk setujui atau tolak.`,
-    url: `/stok?station=${st}&cek=1`,
-    tag: `opname-${st}`,
-  };
-}
 
 /**
  * Detail satu opname beserta penilaiannya per bahan: selisih dibandingkan pemakaian tercatat (penjualan + komplimen)

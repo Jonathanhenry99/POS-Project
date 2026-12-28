@@ -1,6 +1,7 @@
 // Notifikasi aplikasi (Web Push) ke HP owner, mis. hitungan opname karyawan yang ditahan. Muncul seperti notifikasi
 // aplikasi lain di HP (PWA yang sudah di-install); saat ditap, aplikasi membuka alamat di dalam pesan.
 import webpush from 'web-push';
+import { STATION_LABEL, type Station } from '@mourden/shared';
 import { pool } from './db';
 import { background } from './notify';
 
@@ -55,6 +56,28 @@ export async function vapidKeys(subjectHint?: string): Promise<Keys> {
     k = { ...k, subject: subjectHint };
   }
   return k;
+}
+
+const numId = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 });
+
+export interface HeldCount {
+  name: string;
+  unit: string;
+  counted: number;
+  system: number;
+  diff: number;
+}
+
+/** Isi notifikasi ke HP owner untuk hitungan opname karyawan yang ditahan (juga dipakai notifikasi contoh). */
+export function opnameHeldMessage(st: Station, by: string, held: HeldCount[]): PushMessage {
+  const lines = held.slice(0, 3).map((h) => `${h.name} ${numId.format(h.counted)} ${h.unit} (sistem ${numId.format(h.system)})`);
+  const more = held.length > 3 ? ` +${held.length - 3} lainnya` : '';
+  return {
+    title: `Opname ${STATION_LABEL[st]} perlu dicek`,
+    body: `${by} menghitung ${lines.join(', ')}${more}. Stok belum diubah. Tap untuk setujui atau tolak.`,
+    url: `/stok?station=${st}&cek=1`,
+    tag: `opname-${st}`,
+  };
 }
 
 /** Kirim ke semua perangkat owner yang menyalakan notifikasi. Tidak pernah menggagalkan pemanggil. */

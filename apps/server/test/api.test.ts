@@ -385,6 +385,15 @@ describe('stok & opname', () => {
     expect(await stockOf('Biji Kopi Arabika')).toBe(beans.stock - 40);
     await request(app).post(`/api/opname/${id}/resolve`).set(asOwner()).send({ action: 'approve' }).expect(400);
     expect((await request(app).get('/api/opname/sheet?station=bar').set(asOwner())).body.pending).toEqual([]);
+
+    // Contoh bentuk notifikasi dari Pengaturan: format sama, ditandai contoh, tidak membuat opname apa pun.
+    const before = (await pool.query('select count(*)::int as n from opnames')).rows[0].n;
+    expect((await request(app).post('/api/push/test').set(asOwner()).send({ kind: 'opname' }).expect(200)).body).toMatchObject({ ok: true, sent: 1 });
+    expect(pushed.at(-1)!.payload).toMatchObject({ title: 'Opname Bar perlu dicek (contoh)', url: '/stok?station=bar&cek=1' });
+    expect(pushed.at(-1)!.payload.body).toMatch(/^Barista menghitung .+ 0 .+ \(sistem .+\)\. Stok belum diubah\. Tap untuk setujui atau tolak\.$/);
+    expect((await pool.query('select count(*)::int as n from opnames')).rows[0].n).toBe(before);
+    expect((await request(app).post('/api/push/test').set(asOwner()).send({}).expect(200)).body.sent).toBe(1);
+    expect(pushed.at(-1)!.payload.title).toBe('Notifikasi aktif');
     setPushSender(null);
   });
 

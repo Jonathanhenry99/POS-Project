@@ -4,7 +4,9 @@ import { z } from 'zod';
 import { need } from '../auth';
 import { audit, pool } from '../db';
 import { badRequest, parse } from '../http';
-import { pushToOwners, vapidKeys } from '../push';
+import { opnameHeldMessage, pushToOwners, vapidKeys, type HeldCount } from '../push';
+import { getStockLevels } from '../repo';
+import type { Station } from '@mourden/shared';
 
 export const pushRouter = Router();
 
@@ -46,8 +48,27 @@ pushRouter.post('/push/unsubscribe', need('admin'), async (req, res) => {
   res.json({ ok: true });
 });
 
-/** Notifikasi uji ke semua perangkat owner, untuk memastikan HP benar-benar berbunyi. */
-pushRouter.post('/push/test', need('admin'), async (_req, res) => {
-  const sent = await pushToOwners({ title: 'Notifikasi aktif', body: 'HP ini akan diberi tahu bila ada hitungan opname yang perlu Anda setujui.', url: '/stok?cek=1', tag: 'test' });
+/** Contoh hitungan janggal: bahan wajib di stasiun pertama yang punya bahan, seolah dihitung 0. Tidak menyimpan apa pun. */
+async function sampleHeld(): Promise<{ station: Station; held: HeldCount[] }> {
+  for (const station of ['bar', 'kitchen', 'umum'] as const) {
+    const levels = (await getStockLevels(pool, { station })).sort((a, b) => Number(b.opnameRequired) - Number(a.opnameRequired) || b.stock - a.stock);
+    if (levels.length) return { station, held: levels.slice(0, 2).map((l) => ({ name: l.name, unit: l.unit, counted: 0, system: l.stock, diff: -l.stock })) };
+  }
+  return { station: 'bar', held: [{ name: 'Fresh Milk', unit: 'ml', counted: 0, system: 10000, diff: -10000 }] };
+}
+
+/**
+ * Notifikasi uji ke semua perangkat owner. `basic` = memastikan HP berbunyi; `opname` = contoh bentuk notifikasi
+ * hitungan janggal yang ditahan (ditandai "contoh", tidak ada data yang dibuat atau diubah).
+ */
+pushRouter.post('/push/test', need('admin'), async (req, res) => {
+  const { kind } = parse(z.object({ kind: z.enum(['basic', 'opname']).default('basic') }), req.body ?? {});
+  let msg = { title: 'Notifikasi aktif', body: 'HP ini akan diberi tahu bila ada hitungan opname yang perlu Anda setujui.', url: '/stok?cek=1', tag: 'test' };
+  if (kind === 'opname') {
+    const sample = await sampleHeld();
+    const real = opnameHeldMessage(sample.station, 'Barista', sample.held);
+    msg = { ...real, title: `${real.title} (contoh)`, tag: 'test-opname' };
+  }
+  const sent = await pushToOwners(msg);
   res.json({ ok: sent > 0, sent });
 });
