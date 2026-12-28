@@ -1983,10 +1983,10 @@ describe('sisa base saat opname', () => {
   });
 });
 
-describe('hapus opname lama setelah dihitung ulang', () => {
-  it('ditolak selama bahannya sudah dihitung lagi sesudahnya; stok tetap mengikuti hitungan terakhir', async () => {
+describe('batalkan hitungan yang salah input setelah dihitung ulang', () => {
+  it('stok tetap mengikuti hitungan terakhir; hitungan terakhir dibandingkan dengan hitungan sebelum yang dibatalkan', async () => {
     const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
-    const id = (await request(app).post('/api/ingredients').set(H).send({ name: 'Susu Hapus Urut', unit: 'ml', station: 'umum', minStock: 0, costPerUnit: 10, initialStock: 1000 }).expect(201)).body.id as string;
+    const id = (await request(app).post('/api/ingredients').set(H).send({ name: 'Susu Batal Hitung', unit: 'ml', station: 'umum', minStock: 0, costPerUnit: 10, tolerancePct: 3, initialStock: 1000 }).expect(201)).body.id as string;
     const sheet = (await request(app).get('/api/opname/sheet?station=umum').set(H).expect(200)).body;
     const others = sheet.items.filter((x: { opnameRequired: boolean; id: string }) => x.opnameRequired && x.id !== id).map((x: { id: string; stock: number }) => ({ ingredientId: x.id, countedQty: x.stock }));
     const count = async (qty: number) => {
@@ -1995,17 +1995,26 @@ describe('hapus opname lama setelah dihitung ulang', () => {
       return opId;
     };
     const stock = async () => (await request(app).get('/api/opname/sheet?station=umum').set(H)).body.items.find((x: { id: string }) => x.id === id).stock;
-    // Karyawan salah isi 0, owner menghitung ulang 900: stok = 900.
+    const sell = (qty: number) => pool.query("insert into stock_movements (ingredient_id, qty, type) values ($1, $2, 'sale')", [id, -qty]);
+
+    // Kemarin malam owner menghitung 1000. Lalu terjual 300, karyawan salah isi 0, terjual 100 lagi, owner menghitung ulang 590.
+    const kemarin = await count(1000);
+    await sell(300);
     const salah = await count(0);
-    const benar = await count(900);
-    expect(await stock()).toBe(900);
-    // Menghapus hitungan yang salah akan membuat stok 900 + 1000; ditolak.
-    const res = await request(app).delete(`/api/opname/${salah}`).set(H).expect(409);
-    expect(res.body.error).toMatch(/Susu Hapus Urut sudah dihitung lagi sesudahnya/);
-    expect(await stock()).toBe(900);
-    // Yang terbaru boleh dihapus, lalu yang lama.
-    await request(app).delete(`/api/opname/${benar}`).set(H).expect(200);
+    await sell(100);
+    const revisi = await count(590);
+    const item = async () => (await request(app).get(`/api/opname/${revisi}`).set(H)).body.items.find((x: { ingredientId: string }) => x.ingredientId === id);
+    expect(await item()).toMatchObject({ systemQty: -100, diff: 690, status: 'lebih', prevId: salah });
+
+    // Batalkan hitungan yang salah: stok tetap 590, revisi kini dibandingkan dengan hitungan kemarin (1000 - 400 terjual).
     await request(app).delete(`/api/opname/${salah}`).set(H).expect(200);
-    expect(await stock()).toBe(1000);
+    expect(await stock()).toBe(590);
+    expect(await item()).toMatchObject({ systemQty: 600, diff: -10, usageQty: 400, allowedQty: 12, status: 'wajar', prevId: kemarin });
+    const moves = (await pool.query<{ qty: number }>("select qty::float8 as qty from stock_movements where ref_type = 'opname' and ref_id = $1 and ingredient_id = $2", [revisi, id])).rows;
+    expect(moves).toEqual([{ qty: -10 }]);
+
+    // Opname terbaru dihapus seperti biasa: stok kembali ke sebelum opname itu.
+    await request(app).delete(`/api/opname/${revisi}`).set(H).expect(200);
+    expect(await stock()).toBe(600);
   });
 });

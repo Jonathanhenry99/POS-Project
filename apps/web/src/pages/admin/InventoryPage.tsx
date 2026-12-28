@@ -490,7 +490,7 @@ function OpnameHistory() {
   const [open, setOpen] = useState<OpnameRow | null>(null);
   const [busy, setBusy] = useState(false);
   const removeOpname = async (o: OpnameRow) => {
-    const ok = await confirmDialog({ title: `Hapus opname ${STATION_LABEL[o.station]}?`, message: `Opname ${formatDateLabel(o.businessDate)} oleh ${o.userName} dihapus dan penyesuaian stoknya dibatalkan. Stasiun ini bisa di-opname ulang.`, confirmLabel: 'Hapus opname', danger: true });
+    const ok = await confirmDialog({ title: `Hapus opname ${STATION_LABEL[o.station]}?`, message: `Opname ${formatDateLabel(o.businessDate)} oleh ${o.userName} dihapus. Bahan yang belum dihitung lagi kembali ke stok sebelum opname ini; bahan yang sudah dihitung lagi sesudahnya tetap mengikuti hitungan terakhir (selisihnya dibandingkan dengan hitungan sebelum opname ini).`, confirmLabel: 'Hapus opname', danger: true });
     if (!ok) return;
     setBusy(true);
     try {

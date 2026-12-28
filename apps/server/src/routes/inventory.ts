@@ -1,7 +1,7 @@
 // Bahan baku, pergerakan stok (masuk/terbuang/koreksi), dan stock opname harian.
 import { Router } from 'express';
 import { z } from 'zod';
-import { STATION_LABEL, baseEquivalents, businessDate, can, countFromBreakdown, formatTime, opnameCheck, type BaseIngredient } from '@mourden/shared';
+import { STATION_LABEL, baseEquivalents, businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
 import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { HttpError, badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
@@ -503,16 +503,16 @@ async function opnameDetail(id: string) {
   );
   if (!head[0]) throw notFound();
   const [{ rows }, settings, bases] = await Promise.all([
-    pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number; prevAt: string | null; prevBy: string | null }>(
+    pool.query<{ ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; detail: unknown; tolerancePct: number | null; usageQty: number; firstCount: boolean; costPerUnit: number; prevAt: string | null; prevBy: string | null; prevId: string | null }>(
       `select oi.ingredient_id as "ingredientId", i.name, i.unit, oi.system_qty as "systemQty", oi.counted_qty as "countedQty",
          oi.diff, (oi.diff * oi.unit_cost)::float8 as "diffValue", oi.detail, oi.unit_cost as "costPerUnit",
          i.tolerance_pct as "tolerancePct", prev.at is null as "firstCount", coalesce(u.qty, 0)::float8 as "usageQty",
-         prev.at as "prevAt", prev.by as "prevBy"
+         prev.at as "prevAt", prev.by as "prevBy", prev.id as "prevId"
        from opname_items oi
        join opnames o on o.id = oi.opname_id
        join ingredients i on i.id = oi.ingredient_id
        left join lateral (
-         select o2.created_at as at, o2.user_name as by from opname_items oi2 join opnames o2 on o2.id = oi2.opname_id
+         select o2.id, o2.created_at as at, o2.user_name as by from opname_items oi2 join opnames o2 on o2.id = oi2.opname_id
          where oi2.ingredient_id = oi.ingredient_id and o2.created_at < o.created_at
          order by o2.created_at desc limit 1
        ) prev on true
@@ -546,37 +546,47 @@ inventoryRouter.get('/opname/:id', need('stock.opname'), async (req, res) => {
 });
 
 /**
- * Hapus satu opname (mis. hasil uji): penyesuaian stok yang dibuatnya ikut dibatalkan, dan stasiun itu bisa
- * di-opname ulang hari ini. Ditolak bila bahannya sudah dihitung lagi sesudahnya: hitungan sesudahnya dihitung di atas
- * opname ini, jadi membatalkan penyesuaiannya akan menggeser stok dari hitungan terakhir.
+ * Hapus/batalkan satu opname (mis. hasil uji, atau hitungan karyawan yang salah input). Bahan yang tidak dihitung lagi
+ * sesudahnya kembali ke stok sebelum opname ini. Bahan yang SUDAH dihitung lagi sesudahnya tetap mengikuti hitungan
+ * berikutnya itu: penyesuaian opname ini dilipat ke hitungan berikutnya (stok sistem & selisihnya dihitung ulang seolah
+ * opname ini tidak pernah ada), sehingga hitungan berikutnya dibandingkan dengan hitungan sebelum opname ini.
  */
 inventoryRouter.delete('/opname/:id', need('admin'), async (req, res) => {
   const id = parse(uuid, req.params.id);
-  const tz = await getTimezone(pool);
+  const user = req.auth.user!;
   const info = await tx(async (c) => {
     const { rows } = await c.query<{ station: string; business_date: string; user_name: string; created_at: string }>('select station, business_date, user_name, created_at from opnames where id = $1 for update', [id]);
     if (!rows[0]) throw notFound('Opname tidak ditemukan');
-    const { rows: later } = await c.query<{ name: string; userName: string; createdAt: string }>(
-      `select i.name, o2.user_name as "userName", o2.created_at as "createdAt"
-       from opname_items oi
-       join opname_items oi2 on oi2.ingredient_id = oi.ingredient_id and oi2.opname_id <> oi.opname_id
-       join opnames o2 on o2.id = oi2.opname_id
-       join ingredients i on i.id = oi.ingredient_id
-       where oi.opname_id = $1 and o2.created_at > $2
-       order by o2.created_at desc, i.name`,
-      [id, rows[0].created_at],
-    );
-    if (later[0]) {
-      const names = [...new Set(later.map((l) => l.name))];
-      throw new HttpError(
-        409,
-        `Opname ini tidak bisa dihapus: ${names.slice(0, 4).join(', ')}${names.length > 4 ? ', ...' : ''} sudah dihitung lagi sesudahnya (${later[0].userName} ${formatTime(later[0].createdAt, tz)}). Stok sekarang mengikuti hitungan terakhir itu; menghapus opname lama akan menggeser stok. Bila perlu, hapus opname yang lebih baru dulu.`,
+    const { rows: items } = await c.query<{ ingredientId: string; diff: number }>('select ingredient_id as "ingredientId", diff from opname_items where opname_id = $1', [id]);
+    const folded: { ingredientId: string; into: string; diff: number }[] = [];
+    for (const it of items) {
+      if (!it.diff) continue;
+      // Hitungan berikutnya untuk bahan ini (bila ada).
+      const { rows: next } = await c.query<{ opnameId: string; unitCost: number; userId: string | null; note: string }>(
+        `select oi.opname_id as "opnameId", oi.unit_cost as "unitCost", o.user_id as "userId", o.note
+         from opname_items oi join opnames o on o.id = oi.opname_id
+         where oi.ingredient_id = $1 and o.created_at > $2 and o.id <> $3
+         order by o.created_at asc limit 1 for update of oi`,
+        [it.ingredientId, rows[0].created_at, id],
       );
+      if (!next[0]) continue;
+      const n = next[0];
+      await c.query('update opname_items set system_qty = system_qty - $3, diff = diff + $3 where opname_id = $1 and ingredient_id = $2', [n.opnameId, it.ingredientId, it.diff]);
+      const { rowCount } = await c.query("update stock_movements set qty = qty + $3 where ref_type = 'opname' and ref_id = $1 and ingredient_id = $2", [n.opnameId, it.ingredientId, it.diff]);
+      if (!rowCount) {
+        await c.query(
+          `insert into stock_movements (ingredient_id, qty, type, unit_cost, ref_type, ref_id, note, user_id, created_at)
+           select $2, $3, 'opname', $4, 'opname', $1, $5, $6, created_at from opnames where id = $1`,
+          [n.opnameId, it.ingredientId, it.diff, n.unitCost, n.note, n.userId],
+        );
+      }
+      await c.query("delete from stock_movements where ref_type = 'opname' and ref_id = $1 and ingredient_id = $2 and qty = 0", [n.opnameId, it.ingredientId]);
+      folded.push({ ingredientId: it.ingredientId, into: n.opnameId, diff: it.diff });
     }
     await c.query("delete from stock_movements where ref_type = 'opname' and ref_id = $1", [id]);
     await c.query('delete from opnames where id = $1', [id]);
-    await audit(c, req.auth.user!.id, 'delete', 'opname', id, rows[0]);
-    return rows[0];
+    await audit(c, user.id, 'delete', 'opname', id, { ...rows[0], folded });
+    return { ...rows[0], folded: folded.length };
   });
   await stockChanged({ silent: true });
   res.json({ ok: true, ...info });

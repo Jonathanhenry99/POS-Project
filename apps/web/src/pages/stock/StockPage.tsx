@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { can, defaultStation, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, baseEquivalents, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
+import { businessDate, can, defaultStation, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, baseEquivalents, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { Badge, Button, Empty, ErrorNote, Field, Modal, MoneyInput, Skeleton, TextInput, cx, inputClass } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
@@ -53,7 +53,7 @@ interface Sheet {
 }
 
 interface OpnameResult {
-  opname: { id: string; userName: string; createdAt: string; note?: string };
+  opname: { id: string; userName: string; createdAt: string; note?: string; businessDate?: string };
   items: {
     ingredientId: string;
     name: string;
@@ -71,6 +71,7 @@ interface OpnameResult {
     /** Hitungan sebelumnya bahan ini (pembanding): siapa & kapan. */
     prevAt?: string | null;
     prevBy?: string | null;
+    prevId?: string | null;
     /** physical = hitungan fisik bahan itu sendiri; inBase = isi bahan ini di dalam sisa base. */
     detail?: { physical?: number; inBase?: number } | null;
   }[];
@@ -447,7 +448,7 @@ function Opname() {
       {isOwner && sheet && <SetupReminder items={sheet.items} bases={bases} />}
 
       {showDone ? (
-        <TodayOpnameView done={done} verdict={verdict} isOwner={isOwner} error={error} onRedo={() => setRedo(true)} />
+        <TodayOpnameView done={done} verdict={verdict} isOwner={isOwner} error={error} onRedo={() => setRedo(true)} onChanged={() => setReload((n) => n + 1)} />
       ) : (
       <>
       {/* Cari + filter */}
@@ -729,8 +730,9 @@ const CHECK_TONE: Record<OpnameCheckStatus, { pill: string; dot: string }> = {
 };
 const CHECK_RANK: Record<OpnameCheckStatus, number> = { hilang: 0, lebih: 1, wajar: 2, patokan: 3, cocok: 4 };
 
-function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: OpnameResult | null; verdict: Verdict | null; isOwner: boolean; error: string; onRedo: () => void }) {
+function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: { done: OpnameResult | null; verdict: Verdict | null; isOwner: boolean; error: string; onRedo: () => void; onChanged: () => void }) {
   const [showAll, setShowAll] = useState(false);
+  const [cancelling, setCancelling] = useState('');
   const tz = useStoreTz();
   if (error) return <ErrorNote>{error}</ErrorNote>;
   if (!done || !verdict)
@@ -746,6 +748,30 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
   const attention = sorted.filter((i) => i.status !== 'cocok');
   const list = showAll || !attention.length ? sorted : attention;
   const staffList = sorted.filter((i) => i.diff !== 0);
+  // Hitungan lain di hari yang sama yang menjadi pembanding (mis. hitungan karyawan yang lalu dihitung ulang owner).
+  const sameDayPrev = isOwner
+    ? [...new Map(done.items.filter((i) => i.prevId && i.prevAt && i.prevBy !== done.opname.userName && businessDate(i.prevAt, tz) === businessDate(done.opname.createdAt, tz)).map((i) => [i.prevId!, { id: i.prevId!, by: i.prevBy ?? '', at: i.prevAt! }])).values()]
+    : [];
+  const cancelPrev = async (p: { id: string; by: string; at: string }) => {
+    const label = `${p.by} ${formatTime(p.at, tz)}`;
+    const ok = await confirmDialog({
+      title: `Batalkan hitungan ${label}?`,
+      message: `Pakai ini bila hitungan itu salah input. Hitungan itu dihapus dari riwayat (tercatat di log). Stok tetap mengikuti hitungan ini; selisihnya dibandingkan lagi dengan hitungan sebelumnya (mis. hitungan kemarin malam) dikurangi penjualan sejak itu.`,
+      confirmLabel: 'Batalkan hitungan',
+      danger: true,
+    });
+    if (!ok) return;
+    setCancelling(p.id);
+    try {
+      await api(`/opname/${p.id}`, { method: 'DELETE' });
+      toast(`Hitungan ${label} dibatalkan`);
+      onChanged();
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    } finally {
+      setCancelling('');
+    }
+  };
   return (
     <div className="flex flex-col gap-3">
       {isOwner ? (
@@ -761,6 +787,18 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
           <Stat label="Ada selisih" value={String(verdict.diffCount)} tone={verdict.diffCount ? 'warn' : 'good'} />
         </div>
       )}
+
+      {sameDayPrev.map((p) => (
+        <section key={p.id} className="flex flex-wrap items-center gap-3 rounded-2xl border border-line bg-surface-2 px-3.5 py-3">
+          <RotateCcw className="size-5 shrink-0 text-fg-muted" />
+          <p className="min-w-0 flex-1 basis-56 text-sm text-fg-muted">
+            Dibandingkan dengan <b className="text-fg">hitungan {p.by} {formatTime(p.at, tz)}</b>. Bila hitungan itu salah input, batalkan supaya hasil ini dibandingkan dengan hitungan sebelumnya.
+          </p>
+          <Button size="sm" variant="outline" loading={cancelling === p.id} onClick={() => void cancelPrev(p)}>
+            Batalkan hitungan {p.by}
+          </Button>
+        </section>
+      ))}
 
       {isOwner ? (
         <section className="rounded-3xl border border-line bg-surface p-2 shadow-card">
@@ -780,7 +818,7 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo }: { done: Opna
                   {(i.status === 'hilang' || i.status === 'wajar' || i.status === 'lebih') && (
                     <p className="text-xs text-fg-subtle tabular">
                       {i.usageQty > 0 ? `Terpakai ${formatNumber(i.usageQty)} ${i.unit}` : 'Tidak ada penjualan'} sejak hitungan{' '}
-                      {i.prevBy && i.prevAt ? `${i.prevBy} ${formatTime(i.prevAt, tz)}` : 'lalu'}
+                      {i.prevBy && i.prevAt ? `${i.prevBy} ${whenLabel(i.prevAt, done.opname.createdAt, tz)}` : 'lalu'}
                       {i.usageQty > 0 && ` · batas wajar ±${formatNumber(i.allowedQty)} ${i.unit} (${formatNumber(i.tolerancePct)}%)`}
                     </p>
                   )}
@@ -1100,6 +1138,16 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
       </Button>
     </div>
   );
+}
+
+/** Jam hitungan pembanding; bila bukan hari yang sama: "kemarin 22:49" atau "26/12 22:49". */
+function whenLabel(at: string, ref: string, tz: string) {
+  const days = Math.round((Date.parse(businessDate(ref, tz)) - Date.parse(businessDate(at, tz))) / 86_400_000);
+  const time = formatTime(at, tz);
+  if (days === 0) return time;
+  if (days === 1) return `kemarin ${time}`;
+  const d = businessDate(at, tz);
+  return `${d.slice(8)}/${d.slice(5, 7)} ${time}`;
 }
 
 const inBaseNote = (i: OpnameResult['items'][number]) =>
