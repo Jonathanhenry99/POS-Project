@@ -70,11 +70,11 @@ export interface HeldCount {
 
 /** Isi notifikasi ke HP owner untuk hitungan opname karyawan yang ditahan (juga dipakai notifikasi contoh). */
 export function opnameHeldMessage(st: Station, by: string, held: HeldCount[]): PushMessage {
-  const lines = held.slice(0, 3).map((h) => `${h.name} ${numId.format(h.counted)} ${h.unit} (sistem ${numId.format(h.system)})`);
-  const more = held.length > 3 ? ` +${held.length - 3} lainnya` : '';
+  const list = held.slice(0, 4).map((h) => `• ${h.name}: dihitung ${numId.format(h.counted)} ${h.unit}, sistem ${numId.format(h.system)} ${h.unit}`);
+  if (held.length > 4) list.push(`• dan ${held.length - 4} bahan lainnya`);
   return {
-    title: `Opname ${STATION_LABEL[st]} perlu dicek`,
-    body: `${by} menghitung ${lines.join(', ')}${more}. Stok belum diubah. Tap untuk setujui atau tolak.`,
+    title: `SO ${STATION_LABEL[st]} perlu persetujuan Anda`,
+    body: `${by} menghitung ${held.length} bahan yang jauh berbeda dari catatan sistem:\n${list.join('\n')}\nStok belum diubah. Tekan untuk setujui atau tolak.`,
     url: `/stok?station=${st}&cek=1`,
     tag: `opname-${st}`,
   };

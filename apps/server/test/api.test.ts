@@ -367,8 +367,8 @@ describe('stok & opname', () => {
     expect(await stockOf('Biji Kopi Arabika')).toBe(beans.stock);
     await drainNotifications();
     expect(pushed).toHaveLength(1);
-    expect(pushed[0].payload).toMatchObject({ title: 'Opname Bar perlu dicek', url: '/stok?station=bar&cek=1' });
-    expect(pushed[0].payload.body).toMatch(/Biji Kopi Arabika .* \(sistem .*\)\. Stok belum diubah/);
+    expect(pushed[0].payload).toMatchObject({ title: 'SO Bar perlu persetujuan Anda', url: '/stok?station=bar&cek=1' });
+    expect(pushed[0].payload.body).toMatch(/menghitung 1 bahan yang jauh berbeda dari catatan sistem:\n• Biji Kopi Arabika: dihitung .+ gr, sistem .+ gr\nStok belum diubah\. Tekan untuk setujui atau tolak\.$/);
     const pend = (await request(app).get('/api/opname/sheet?station=bar').set(asOwner())).body.pending;
     expect(pend).toEqual([expect.objectContaining({ id, count: 1 })]);
     // Karyawan tidak melihat daftar yang ditahan.
@@ -390,8 +390,8 @@ describe('stok & opname', () => {
     // Contoh bentuk notifikasi dari Pengaturan: format sama, ditandai contoh, tidak membuat opname apa pun.
     const before = (await pool.query('select count(*)::int as n from opnames')).rows[0].n;
     expect((await request(app).post('/api/push/test').set(asOwner()).send({ kind: 'opname' }).expect(200)).body).toMatchObject({ ok: true, sent: 1 });
-    expect(pushed.at(-1)!.payload).toMatchObject({ title: 'Opname Bar perlu dicek (contoh)', url: '/stok?station=bar&cek=1' });
-    expect(pushed.at(-1)!.payload.body).toMatch(/^Barista menghitung .+ 0 .+ \(sistem .+\)\. Stok belum diubah\. Tap untuk setujui atau tolak\.$/);
+    expect(pushed.at(-1)!.payload).toMatchObject({ title: 'SO Bar perlu persetujuan Anda (contoh)', url: '/stok?station=bar&cek=1' });
+    expect(pushed.at(-1)!.payload.body).toMatch(/^Barista menghitung \d bahan yang jauh berbeda dari catatan sistem:(\n• .+: dihitung 0 .+, sistem .+)+\nStok belum diubah\. Tekan untuk setujui atau tolak\.$/);
     expect((await pool.query('select count(*)::int as n from opnames')).rows[0].n).toBe(before);
     expect((await request(app).post('/api/push/test').set(asOwner()).send({}).expect(200)).body.sent).toBe(1);
     expect(pushed.at(-1)!.payload.title).toBe('Notifikasi aktif');
@@ -643,8 +643,8 @@ describe('hari usaha dan arsip terminal kasir', () => {
     await drainNotifications();
     // Ringkasan tutup toko ke HP owner, sekali saja.
     expect(pushed).toHaveLength(1);
-    expect(pushed[0].title).toMatch(/Tutup toko Sel, 6 Okt/);
-    expect(pushed[0].body).toMatch(/^Rp 0 · 0 transaksi\. Kas sesuai\./);
+    expect(pushed[0].title).toMatch(/^Tutup toko Sel, 6 Okt: /);
+    expect(pushed[0].body).toMatch(/^Penjualan Rp 0 dari 0 transaksi\n✅ Uang kas cocok dengan catatan/);
     const retry = await request(app).put(`/api/business-days/${day.id}`).set(asDevice('kasir')).send({ ...closed, closingNote: 'Jangan menulis ulang' });
     expect(retry.body.status).toBe('closed-unchanged');
     await drainNotifications();
@@ -2114,7 +2114,7 @@ describe('hitungan karyawan yang janggal ditahan', () => {
     expect(zero.item).toMatchObject({ status: 'hilang', state: 'pending', diff: -885 });
     expect(await stock()).toBe(885);
     await drainNotifications();
-    expect(pushed.at(-1)).toMatch(/Susu Tahan Uji 0 ml \(sistem 885\)/);
+    expect(pushed.at(-1)).toMatch(/• Susu Tahan Uji: dihitung 0 ml, sistem 885 ml/);
     // Laporan selisih tidak memakai hitungan yang ditahan.
     const variance = (await request(app).get(`/api/reports/stock-variance?from=2000-01-01&to=2100-01-01`).set(H).expect(200)).body;
     const v = (variance.rows ?? variance).find((x: { ingredientId: string }) => x.ingredientId === id);
@@ -2153,8 +2153,8 @@ describe('isi notifikasi tutup toko', () => {
   };
   it('semua aman: judul tenang, ringkasan lengkap', () => {
     expect(closingMessage(base)).toEqual({
-      title: 'Tutup toko Sen, 28 Des · semua aman',
-      body: 'Rp 3.450.000 · 128 transaksi. Kas sesuai. SO: Bar aman, Kitchen aman.',
+      title: 'Tutup toko Sen, 28 Des: semua aman',
+      body: 'Penjualan Rp 3.450.000 dari 128 transaksi\n✅ Uang kas cocok dengan catatan\n✅ SO Bar aman, selisih masih wajar\n✅ SO Kitchen aman, selisih masih wajar',
       url: '/admin/shift',
       tag: 'close-2026-12-28',
     });
@@ -2170,14 +2170,27 @@ describe('isi notifikasi tutup toko', () => {
         { station: 'kitchen', done: false, kurang: 0, kurangValue: 0, lebih: 0, held: 0 },
       ],
     });
-    expect(m.title).toBe('Kas kurang Rp 20.000 · Tutup toko Sen, 28 Des');
-    expect(m.body).toBe('Rp 3.450.000 · 128 transaksi (2 void). Kas kurang Rp 20.000. QRIS kurang Rp 15.000. SO: Bar 1 ditahan, 1 kurang, Kitchen belum.');
+    expect(m.title).toBe('Tutup toko Sen, 28 Des: 5 hal perlu dicek');
+    expect(m.body.split('\n')).toEqual([
+      'Penjualan Rp 3.450.000 dari 128 transaksi (2 dibatalkan)',
+      '⚠️ Uang kas kurang Rp 20.000 dari seharusnya',
+      '⚠️ Settlement QRIS kurang Rp 15.000 dari catatan POS',
+      '⚠️ SO Bar: 1 hitungan menunggu persetujuan Anda',
+      '⚠️ SO Bar: 1 bahan kurang melebihi batas wajar (± Rp 30.000)',
+      '⚠️ SO Kitchen belum dilakukan',
+    ]);
     expect(m.url).toBe('/stok?station=bar&cek=1');
   });
   it('kas sesuai tapi SO belum dilakukan', () => {
     const m = closingMessage({ ...base, stations: [{ station: 'bar', done: false, kurang: 0, kurangValue: 0, lebih: 0, held: 0 }] });
-    expect(m.title).toBe('SO Bar belum · Tutup toko Sen, 28 Des');
+    expect(m.title).toBe('Tutup toko Sen, 28 Des: SO Bar belum dilakukan');
     expect(m.url).toBe('/admin/stok?tab=opname');
-    expect(closingMessage({ ...base, cash: { counted: false, diff: 0 }, stations: [] }).body).toBe('Rp 3.450.000 · 128 transaksi. Kas tidak dihitung.');
+    // Satu masalah saja: langsung disebut di judul.
+    const cash = closingMessage({ ...base, cash: { counted: true, diff: 20500 } });
+    expect(cash.title).toBe('Tutup toko Sen, 28 Des: kas lebih Rp 20.500');
+    expect(cash.url).toBe('/admin/shift');
+    const lebih = closingMessage({ ...base, stations: [{ station: 'bar', done: true, kurang: 0, kurangValue: 0, lebih: 3, held: 0 }] });
+    expect(lebih.body).toContain('⚠️ SO Bar: 3 bahan lebih banyak dari catatan sistem');
+    expect(closingMessage({ ...base, cash: { counted: false, diff: 0 }, stations: [] }).body).toBe('Penjualan Rp 3.450.000 dari 128 transaksi\n⚠️ Uang kas tidak dihitung saat tutup kasir');
   });
 });

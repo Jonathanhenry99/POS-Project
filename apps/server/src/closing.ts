@@ -37,41 +37,46 @@ function dateLabel(date: string) {
   return new Intl.DateTimeFormat('id-ID', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(`${date}T00:00:00Z`));
 }
 
-/** Settlement EDC lebih kecil dari catatan POS = kurang. */
-const edcText = (e: ClosingInput['edc'][number]) => `${EDC_LABEL[e.method]} ${e.diff < 0 ? 'kurang' : 'lebih'} ${formatRupiah(Math.abs(e.diff))}`;
-
-function stationText(s: StationClosing) {
-  const parts: string[] = [];
-  if (!s.done) parts.push('belum');
-  if (s.held) parts.push(`${s.held} ditahan`);
-  if (s.kurang) parts.push(`${s.kurang} kurang`);
-  if (s.lebih) parts.push(`${s.lebih} lebih`);
-  return `${STATION_LABEL[s.station]} ${parts.length ? parts.join(', ') : 'aman'}`;
-}
-
 /**
- * Isi notifikasi tutup toko. Judul langsung berisi kesimpulan: masalah terpenting di depan (kas, lalu SO), atau
- * "semua aman". Ditekan: ke persetujuan bila ada hitungan ditahan, ke rekap tutup kasir bila kas bermasalah,
- * ke riwayat opname bila SO bermasalah.
+ * Isi notifikasi tutup toko, ditulis supaya bisa dipahami siapa pun tanpa penjelasan: satu baris per hal, tanda
+ * ✅ (aman) atau ⚠️ (perlu dicek). Judul: "semua aman", masalahnya bila hanya satu, atau "N hal perlu dicek".
+ * Ditekan: ke persetujuan bila ada hitungan ditahan, ke rekap tutup kasir bila kas bermasalah, ke riwayat opname
+ * bila SO bermasalah.
  */
 export function closingMessage(x: ClosingInput): PushMessage {
-  const issues: { text: string; url: string }[] = [];
-  if (x.cash.counted && x.cash.diff !== 0) issues.push({ text: `Kas ${x.cash.diff < 0 ? 'kurang' : 'lebih'} ${formatRupiah(Math.abs(x.cash.diff))}`, url: '/admin/shift' });
-  for (const e of x.edc) issues.push({ text: edcText(e), url: '/admin/shift' });
-  for (const s of x.stations) if (s.held) issues.push({ text: `SO ${STATION_LABEL[s.station]} ditahan`, url: `/stok?station=${s.station}&cek=1` });
-  for (const s of x.stations) if (s.kurang) issues.push({ text: `SO ${STATION_LABEL[s.station]} kurang`, url: '/admin/stok?tab=opname' });
-  for (const s of x.stations) if (!s.done) issues.push({ text: `SO ${STATION_LABEL[s.station]} belum`, url: '/admin/stok?tab=opname' });
-  for (const s of x.stations) if (s.lebih) issues.push({ text: `SO ${STATION_LABEL[s.station]} lebih`, url: '/admin/stok?tab=opname' });
-  // Hitungan yang ditahan perlu tindakan, jadi tujuan tap-nya didahulukan walau judulnya menyebut kas.
-  const target = issues.find((i) => i.url.startsWith('/stok')) ?? issues[0];
+  const lines: string[] = [`Penjualan ${formatRupiah(x.netSales)} dari ${x.orderCount} transaksi${x.voidCount ? ` (${x.voidCount} dibatalkan)` : ''}`];
+  const issues: { short: string; url: string }[] = [];
+  const ok = (text: string) => lines.push(`✅ ${text}`);
+  const warn = (text: string, short: string, url: string) => {
+    lines.push(`⚠️ ${text}`);
+    issues.push({ short, url });
+  };
+  const rp = (n: number) => formatRupiah(Math.abs(n));
 
-  const day = dateLabel(x.businessDate);
-  const cash = !x.cash.counted ? 'Kas tidak dihitung.' : x.cash.diff === 0 ? 'Kas sesuai.' : `Kas ${x.cash.diff < 0 ? 'kurang' : 'lebih'} ${formatRupiah(Math.abs(x.cash.diff))}.`;
-  const edc = x.edc.map((e) => ` ${edcText(e)}.`).join('');
-  const so = x.stations.length ? ` SO: ${x.stations.map(stationText).join(', ')}.` : '';
+  if (!x.cash.counted) warn('Uang kas tidak dihitung saat tutup kasir', 'kas tidak dihitung', '/admin/shift');
+  else if (x.cash.diff === 0) ok('Uang kas cocok dengan catatan');
+  else {
+    const w = x.cash.diff < 0 ? 'kurang' : 'lebih';
+    warn(`Uang kas ${w} ${rp(x.cash.diff)} dari seharusnya`, `kas ${w} ${rp(x.cash.diff)}`, '/admin/shift');
+  }
+  for (const e of x.edc) {
+    const w = e.diff < 0 ? 'kurang' : 'lebih';
+    warn(`Settlement ${EDC_LABEL[e.method]} ${w} ${rp(e.diff)} dari catatan POS`, `${EDC_LABEL[e.method]} ${w} ${rp(e.diff)}`, '/admin/shift');
+  }
+  for (const s of x.stations) {
+    const st = STATION_LABEL[s.station];
+    if (s.held) warn(`SO ${st}: ${s.held} hitungan menunggu persetujuan Anda`, `SO ${st} menunggu persetujuan`, `/stok?station=${s.station}&cek=1`);
+    if (!s.done) warn(`SO ${st} belum dilakukan`, `SO ${st} belum dilakukan`, '/admin/stok?tab=opname');
+    if (s.kurang) warn(`SO ${st}: ${s.kurang} bahan kurang melebihi batas wajar${s.kurangValue ? ` (± ${rp(s.kurangValue)})` : ''}`, `SO ${st} ada bahan kurang`, '/admin/stok?tab=opname');
+    if (s.lebih) warn(`SO ${st}: ${s.lebih} bahan lebih banyak dari catatan sistem`, `SO ${st} ada bahan lebih`, '/admin/stok?tab=opname');
+    if (s.done && !s.held && !s.kurang && !s.lebih) ok(`SO ${st} aman, selisih masih wajar`);
+  }
+  // Hitungan yang ditahan perlu tindakan, jadi tujuan tap-nya didahulukan walau ada masalah lain.
+  const target = issues.find((i) => i.url.startsWith('/stok')) ?? issues[0];
+  const status = !issues.length ? 'semua aman' : issues.length === 1 ? issues[0].short : `${issues.length} hal perlu dicek`;
   return {
-    title: issues.length ? `${issues[0].text} · Tutup toko ${day}` : `Tutup toko ${day} · semua aman`,
-    body: `${formatRupiah(x.netSales)} · ${x.orderCount} transaksi${x.voidCount ? ` (${x.voidCount} void)` : ''}. ${cash}${edc}${so}`,
+    title: `Tutup toko ${dateLabel(x.businessDate)}: ${status}`,
+    body: lines.join('\n'),
     url: target?.url ?? '/admin/shift',
     tag: `close-${x.businessDate}`,
   };
