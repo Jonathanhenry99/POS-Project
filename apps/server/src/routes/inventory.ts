@@ -1,7 +1,7 @@
 // Bahan baku, pergerakan stok (masuk/terbuang/koreksi), dan stock opname harian.
 import { Router } from 'express';
 import { z } from 'zod';
-import { STATION_LABEL, baseEquivalents, businessDate, can, countFromBreakdown, opnameCheck, type BaseIngredient } from '@mourden/shared';
+import { STATION_LABEL, baseEquivalents, businessDate, can, countFromBreakdown, formatTime, opnameCheck, type BaseIngredient } from '@mourden/shared';
 import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { HttpError, badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
@@ -547,13 +547,32 @@ inventoryRouter.get('/opname/:id', need('stock.opname'), async (req, res) => {
 
 /**
  * Hapus satu opname (mis. hasil uji): penyesuaian stok yang dibuatnya ikut dibatalkan, dan stasiun itu bisa
- * di-opname ulang hari ini.
+ * di-opname ulang hari ini. Ditolak bila bahannya sudah dihitung lagi sesudahnya: hitungan sesudahnya dihitung di atas
+ * opname ini, jadi membatalkan penyesuaiannya akan menggeser stok dari hitungan terakhir.
  */
 inventoryRouter.delete('/opname/:id', need('admin'), async (req, res) => {
   const id = parse(uuid, req.params.id);
+  const tz = await getTimezone(pool);
   const info = await tx(async (c) => {
-    const { rows } = await c.query<{ station: string; business_date: string; user_name: string }>('select station, business_date, user_name from opnames where id = $1 for update', [id]);
+    const { rows } = await c.query<{ station: string; business_date: string; user_name: string; created_at: string }>('select station, business_date, user_name, created_at from opnames where id = $1 for update', [id]);
     if (!rows[0]) throw notFound('Opname tidak ditemukan');
+    const { rows: later } = await c.query<{ name: string; userName: string; createdAt: string }>(
+      `select i.name, o2.user_name as "userName", o2.created_at as "createdAt"
+       from opname_items oi
+       join opname_items oi2 on oi2.ingredient_id = oi.ingredient_id and oi2.opname_id <> oi.opname_id
+       join opnames o2 on o2.id = oi2.opname_id
+       join ingredients i on i.id = oi.ingredient_id
+       where oi.opname_id = $1 and o2.created_at > $2
+       order by o2.created_at desc, i.name`,
+      [id, rows[0].created_at],
+    );
+    if (later[0]) {
+      const names = [...new Set(later.map((l) => l.name))];
+      throw new HttpError(
+        409,
+        `Opname ini tidak bisa dihapus: ${names.slice(0, 4).join(', ')}${names.length > 4 ? ', ...' : ''} sudah dihitung lagi sesudahnya (${later[0].userName} ${formatTime(later[0].createdAt, tz)}). Stok sekarang mengikuti hitungan terakhir itu; menghapus opname lama akan menggeser stok. Bila perlu, hapus opname yang lebih baru dulu.`,
+      );
+    }
     await c.query("delete from stock_movements where ref_type = 'opname' and ref_id = $1", [id]);
     await c.query('delete from opnames where id = $1', [id]);
     await audit(c, req.auth.user!.id, 'delete', 'opname', id, rows[0]);

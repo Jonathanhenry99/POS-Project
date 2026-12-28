@@ -1982,3 +1982,30 @@ describe('sisa base saat opname', () => {
     expect((await request(app).get('/api/bases').set(H)).body.find((b: { id: string }) => b.id === base).containerWeight).toBe(200);
   });
 });
+
+describe('hapus opname lama setelah dihitung ulang', () => {
+  it('ditolak selama bahannya sudah dihitung lagi sesudahnya; stok tetap mengikuti hitungan terakhir', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const id = (await request(app).post('/api/ingredients').set(H).send({ name: 'Susu Hapus Urut', unit: 'ml', station: 'umum', minStock: 0, costPerUnit: 10, initialStock: 1000 }).expect(201)).body.id as string;
+    const sheet = (await request(app).get('/api/opname/sheet?station=umum').set(H).expect(200)).body;
+    const others = sheet.items.filter((x: { opnameRequired: boolean; id: string }) => x.opnameRequired && x.id !== id).map((x: { id: string; stock: number }) => ({ ingredientId: x.id, countedQty: x.stock }));
+    const count = async (qty: number) => {
+      const opId = randomUUID();
+      await request(app).put(`/api/opname/${opId}`).set(H).send({ station: 'umum', items: [{ ingredientId: id, countedQty: qty }, ...others] }).expect(201);
+      return opId;
+    };
+    const stock = async () => (await request(app).get('/api/opname/sheet?station=umum').set(H)).body.items.find((x: { id: string }) => x.id === id).stock;
+    // Karyawan salah isi 0, owner menghitung ulang 900: stok = 900.
+    const salah = await count(0);
+    const benar = await count(900);
+    expect(await stock()).toBe(900);
+    // Menghapus hitungan yang salah akan membuat stok 900 + 1000; ditolak.
+    const res = await request(app).delete(`/api/opname/${salah}`).set(H).expect(409);
+    expect(res.body.error).toMatch(/Susu Hapus Urut sudah dihitung lagi sesudahnya/);
+    expect(await stock()).toBe(900);
+    // Yang terbaru boleh dihapus, lalu yang lama.
+    await request(app).delete(`/api/opname/${benar}`).set(H).expect(200);
+    await request(app).delete(`/api/opname/${salah}`).set(H).expect(200);
+    expect(await stock()).toBe(1000);
+  });
+});
