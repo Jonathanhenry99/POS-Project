@@ -69,7 +69,7 @@ type RequestContext = { get?: () => { waitUntil?: (p: Promise<unknown>) => void 
  * Jalankan pekerjaan tanpa menahan jawaban ke tablet. Di Vercel fungsi bisa dibekukan begitu jawaban terkirim,
  * jadi pekerjaan dititipkan ke waitUntil; bila tidak tersedia, ditunggu sampai selesai.
  */
-async function background(work: Promise<unknown>) {
+export async function background(work: Promise<unknown>) {
   const safe = work.catch((e) => console.error('[notify]', e));
   pending.add(safe);
   void safe.finally(() => pending.delete(safe));

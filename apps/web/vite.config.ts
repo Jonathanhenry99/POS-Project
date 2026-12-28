@@ -33,6 +33,8 @@ export default defineConfig({
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api\//],
         cleanupOutdatedCaches: true,
+        // Notifikasi aplikasi untuk owner: tampilkan notifikasi dan buka halaman yang dituju saat ditekan.
+        importScripts: ['/push-sw.js'],
       },
     }),
   ],

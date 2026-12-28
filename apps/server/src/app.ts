@@ -21,6 +21,7 @@ import { currentEpoch, maintenanceRouter } from './routes/maintenance';
 import { teamRouter } from './routes/team';
 import { esbImportRouter } from './routes/esb-import';
 import { openStateRouter } from './routes/open-state';
+import { pushRouter } from './routes/push';
 import { HttpError } from './http';
 
 /** Kamera (selfie absen) dan lokasi (absen dari HP) hanya untuk situs ini; fitur lain dimatikan. */
@@ -62,7 +63,7 @@ export function createApp() {
     }
     next();
   });
-  api.use(authRouter, adminRouter, catalogRouter, ordersRouter, inventoryRouter, reportsRouter, businessDaysRouter, reviewRouter, notifyRouter, approvalsRouter, attendanceRouter, maintenanceRouter, teamRouter, esbImportRouter, openStateRouter);
+  api.use(authRouter, adminRouter, catalogRouter, ordersRouter, inventoryRouter, reportsRouter, businessDaysRouter, reviewRouter, notifyRouter, approvalsRouter, attendanceRouter, maintenanceRouter, teamRouter, esbImportRouter, openStateRouter, pushRouter);
   api.use((_req, res) => {
     res.status(404).json({ error: 'Endpoint tidak ditemukan' });
   });

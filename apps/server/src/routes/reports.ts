@@ -258,7 +258,7 @@ reportsRouter.get('/reports/stock-variance', need('admin'), async (req, res) => 
      left join (
        select oi.ingredient_id, sum(oi.diff) as diff, count(*) as n
        from opname_items oi join opnames o on o.id = oi.opname_id
-       where o.business_date between $1 and $2 group by 1
+       where o.business_date between $1 and $2 and oi.state = 'applied' group by 1
      ) op on op.ingredient_id = i.id
      where i.active and i.kind = 'raw'`,
     [q.from, q.to, settings.store.timezone],
@@ -310,9 +310,10 @@ reportsRouter.get('/reports/alerts', need('admin'), async (_req, res) => {
   const levels = await getStockLevels(pool);
   const { rows: pending } = await pool.query(
     `select o.id, o.station, o.business_date as "businessDate", o.user_name as "userName",
-       coalesce(sum(oi.diff * oi.unit_cost), 0)::float8 as "diffValue"
+       coalesce(sum(oi.diff * oi.unit_cost), 0)::float8 as "diffValue",
+       count(*) filter (where oi.state = 'pending')::int as "pendingCount"
      from opnames o join opname_items oi on oi.opname_id = o.id
-     where o.business_date >= (now() at time zone $1)::date - 7
+     where o.business_date >= (now() at time zone $1)::date - 7 and oi.state in ('applied', 'pending')
      group by o.id having sum(abs(oi.diff)) > 0 order by o.created_at desc limit 10`,
     [tz],
   );

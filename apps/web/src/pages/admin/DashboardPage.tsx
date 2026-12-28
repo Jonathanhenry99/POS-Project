@@ -36,7 +36,7 @@ import { DeltaPill, HighlightBars, MiniStat, ProgressRing, StatCard, TrendArea }
 
 interface Alerts {
   lowStock: StockLevel[];
-  opnameVariances: { id: string; station: string; businessDate: string; userName: string; diffValue: number }[];
+  opnameVariances: { id: string; station: string; businessDate: string; userName: string; diffValue: number; pendingCount?: number }[];
 }
 
 type Mode = 'hari' | 'minggu' | 'bulan';
@@ -218,6 +218,7 @@ function StockWatch({ alerts }: { alerts: { data: Alerts | null; error: string }
   const out = low.filter((x) => x.status === 'habis').length;
   const variances = alerts.data?.opnameVariances ?? [];
   const diffTotal = variances.reduce((n, o) => n + o.diffValue, 0);
+  const held = variances.reduce((n, o) => n + (o.pendingCount ?? 0), 0);
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <Panel
@@ -260,7 +261,7 @@ function StockWatch({ alerts }: { alerts: { data: Alerts | null; error: string }
       <Panel
         title="Selisih Opname 7 Hari"
         icon={<ClipboardList className="size-[18px]" />}
-        sub={alerts.data ? (variances.length ? `${variances.length} opname berselisih` : 'Hitungan fisik cocok dengan sistem') : undefined}
+        sub={alerts.data ? (variances.length ? `${variances.length} opname berselisih${held ? ` · ${held} hitungan menunggu persetujuan` : ''}` : 'Hitungan fisik cocok dengan sistem') : undefined}
         action={
           variances.length ? (
             <span className={cx('rounded-full px-2.5 py-1 text-xs font-bold tabular', diffTotal < 0 ? 'bg-danger/12 text-danger' : 'bg-success/12 text-success')}>Total {formatRupiah(diffTotal)}</span>
@@ -270,17 +271,33 @@ function StockWatch({ alerts }: { alerts: { data: Alerts | null; error: string }
         {!alerts.data && !alerts.error && <div className="skeleton h-24" />}
         {alerts.data && !variances.length && <p className="text-sm text-fg-muted">Tidak ada selisih opname.</p>}
         <ul className="flex flex-col gap-2">
-          {variances.map((o) => (
-            <li key={o.id} className="tile-soft flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
-              <div className="min-w-0">
-                <p className="truncate font-semibold">
-                  {STATION_LABEL[o.station as keyof typeof STATION_LABEL]} · {o.userName}
-                </p>
-                <p className="text-xs text-fg-muted">{formatDateLabel(o.businessDate)}</p>
-              </div>
-              <span className={cx('font-semibold whitespace-nowrap tabular', o.diffValue < 0 ? 'text-danger' : 'text-success')}>{formatRupiah(o.diffValue)}</span>
-            </li>
-          ))}
+          {variances.map((o) => {
+            const body = (
+              <>
+                <div className="min-w-0">
+                  <p className="truncate font-semibold">
+                    {STATION_LABEL[o.station as keyof typeof STATION_LABEL]} · {o.userName}
+                  </p>
+                  <p className="text-xs text-fg-muted">
+                    {formatDateLabel(o.businessDate)}
+                    {!!o.pendingCount && <span className="ml-1.5 rounded-full bg-warning/18 px-2 py-px font-bold text-[#a16207]">{o.pendingCount} ditahan · tinjau</span>}
+                  </p>
+                </div>
+                <span className={cx('font-semibold whitespace-nowrap tabular', o.diffValue < 0 ? 'text-danger' : 'text-success')}>{formatRupiah(o.diffValue)}</span>
+              </>
+            );
+            return (
+              <li key={o.id}>
+                {o.pendingCount ? (
+                  <Link to={`/stok?station=${o.station}&cek=1`} className="tile-soft flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm ring-1 ring-warning/40 hover:brightness-[0.98]">
+                    {body}
+                  </Link>
+                ) : (
+                  <div className="tile-soft flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">{body}</div>
+                )}
+              </li>
+            );
+          })}
         </ul>
       </Panel>
     </div>

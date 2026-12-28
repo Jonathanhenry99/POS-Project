@@ -18,8 +18,8 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { businessDate, can, defaultStation, formatNumber, formatRupiah, formatTime, OPNAME_CHECK_LABEL, ROLE_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station, baseEquivalents, countFromBreakdown, usesPackaging, type CountResult } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { Badge, Button, Empty, ErrorNote, Field, Modal, MoneyInput, Skeleton, TextInput, cx, inputClass } from '../../components/ui';
@@ -32,6 +32,7 @@ import { TabletSidebar } from '../../components/TabletSidebar';
 import { useMyAttendance } from '../../lib/my-attendance';
 import { currentWeekStart, useWeek } from '../../lib/schedule';
 import { TodayShiftCard } from '../../components/WeekSchedule';
+import { PushCard } from '../../components/PushCard';
 
 /** Bahan racikan yang sisanya wajib diisi saat opname stasiun ini. */
 interface SheetBase {
@@ -50,7 +51,12 @@ interface Sheet {
   items: StockLevel[];
   bases?: SheetBase[];
   doneToday: { id: string; userName: string; createdAt: string } | null;
+  /** Owner: hitungan karyawan yang ditahan menunggu persetujuan (semua stasiun). */
+  pending?: { id: string; station: Station; userName: string; createdAt: string; count: number }[];
 }
+
+/** applied = sudah jadi stok; pending = ditahan menunggu owner; rejected = ditolak owner; superseded = sudah dihitung lagi. */
+type ItemState = 'applied' | 'pending' | 'rejected' | 'superseded';
 
 interface OpnameResult {
   opname: { id: string; userName: string; createdAt: string; note?: string; businessDate?: string };
@@ -74,6 +80,9 @@ interface OpnameResult {
     prevId?: string | null;
     /** physical = hitungan fisik bahan itu sendiri; inBase = isi bahan ini di dalam sisa base. */
     detail?: { physical?: number; inBase?: number } | null;
+    state?: ItemState;
+    resolvedBy?: string;
+    resolvedAt?: string | null;
   }[];
   bases?: { baseId: string; name: string; unit: string; countedQty: number; detail: { gross?: number; tare?: number } | null }[];
 }
@@ -199,7 +208,12 @@ function Opname() {
   const user = useApp((s) => s.user)!;
   const tz = useStoreTz();
   const isOwner = can(user.role, 'admin');
-  const [station, setStation] = useState<Station>(defaultStation(user.role));
+  // Dibuka dari notifikasi: /stok?station=bar&cek=1 -> stasiun itu, lalu gulir ke bagian persetujuan.
+  const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const urlStation = STATIONS.find((x) => x === params.get('station'));
+  const wantCheck = isOwner && params.get('cek') === '1';
+  const [station, setStation] = useState<Station>(urlStation ?? defaultStation(user.role));
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [error, setError] = useState('');
   const [counts, setCounts] = useState<Record<string, string>>({});
@@ -218,6 +232,24 @@ function Opname() {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'semua' | 'belum' | 'sudah'>('semua');
   const draftKey = sheet ? `mourden.opname.${station}.${sheet.businessDate}` : null;
+
+  // Notifikasi ditekan saat halaman ini sudah terbuka: pindah stasiun dan muat ulang daftar yang ditahan.
+  const firstVisit = useRef(true);
+  useEffect(() => {
+    if (firstVisit.current) {
+      firstVisit.current = false;
+      return;
+    }
+    if (!wantCheck) return;
+    if (urlStation) setStation(urlStation);
+    setReload((n) => n + 1);
+  }, [location.key]);
+  const clearCheck = () => {
+    const next = new URLSearchParams(params);
+    next.delete('cek');
+    next.delete('station');
+    setParams(next, { replace: true });
+  };
 
   useEffect(() => {
     setSheet(null);
@@ -427,6 +459,11 @@ function Opname() {
           )}
         </div>
       </section>
+
+      {isOwner && sheet && (!!sheet.pending?.length || wantCheck) && (
+        <ApprovalPanel pending={sheet.pending ?? []} focus={wantCheck} onFocused={clearCheck} onChanged={() => setReload((n) => n + 1)} />
+      )}
+      {isOwner && <PushCard compact />}
 
       {/* Pilih stasiun */}
       <div className="no-scrollbar flex gap-2 overflow-x-auto">
@@ -660,14 +697,20 @@ interface Verdict {
   more: number;
   baseline: number;
   diffCount: number;
+  /** Karyawan: semua bahan yang hitungannya berbeda dari sistem (termasuk yang ditahan/ditolak). */
+  staffDiffs: number;
   /** Rupiah bagian kurang yang melewati batas wajar. */
   excessValue: number;
   /** Total nilai selisih (minus = kurang). */
   diffValue: number;
 }
 
+/** Hitungan yang ditolak owner atau sudah diganti hitungan lain tidak pernah masuk stok. */
+const inactive = (i: { state?: ItemState }) => i.state === 'rejected' || i.state === 'superseded';
+
 function opnameVerdict(r: OpnameResult): Verdict {
-  const by = (s: OpnameCheckStatus) => r.items.filter((i) => i.status === s);
+  const live = r.items.filter((i) => !inactive(i));
+  const by = (s: OpnameCheckStatus) => live.filter((i) => i.status === s);
   const flagged = by('hilang');
   const more = by('lebih').length;
   return {
@@ -679,9 +722,10 @@ function opnameVerdict(r: OpnameResult): Verdict {
     flagged,
     more,
     baseline: by('patokan').length,
-    diffCount: r.items.filter((i) => i.diff !== 0).length,
+    diffCount: live.filter((i) => i.diff !== 0).length,
+    staffDiffs: r.items.filter((i) => i.diff !== 0).length,
     excessValue: flagged.reduce((n, i) => n + i.excessValue, 0),
-    diffValue: r.items.reduce((n, i) => n + i.diffValue, 0),
+    diffValue: live.reduce((n, i) => n + i.diffValue, 0),
   };
 }
 
@@ -692,7 +736,7 @@ function HeroVerdict({ verdict, isOwner }: { verdict: Verdict | null; isOwner: b
   if (!isOwner)
     return (
       <p className="mt-3 rounded-2xl bg-white/10 px-3.5 py-3 text-sm text-white/85">
-        {verdict.counted} bahan dihitung · {verdict.counted - verdict.diffCount} cocok · {verdict.diffCount} ada selisih. Terima kasih!
+        {verdict.counted} bahan dihitung · {verdict.counted - verdict.staffDiffs} cocok · {verdict.staffDiffs} ada selisih. Terima kasih!
       </p>
     );
   const tone = { aman: 'bg-grad-success', lebih: 'bg-[#3b6fd4]', kurang: 'bg-grad-danger' }[verdict.level];
@@ -743,7 +787,7 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: {
         ))}
       </div>
     );
-  const sorted = [...done.items].sort((a, b) => CHECK_RANK[a.status] - CHECK_RANK[b.status] || a.diffValue - b.diffValue || a.name.localeCompare(b.name));
+  const sorted = [...done.items].sort((a, b) => Number(inactive(a)) - Number(inactive(b)) || CHECK_RANK[a.status] - CHECK_RANK[b.status] || a.diffValue - b.diffValue || a.name.localeCompare(b.name));
   // Bahan yang cocok persis disembunyikan dulu supaya yang perlu perhatian langsung terlihat.
   const attention = sorted.filter((i) => i.status !== 'cocok');
   const list = showAll || !attention.length ? sorted : attention;
@@ -783,8 +827,8 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: {
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-2">
-          <Stat label="Cocok" value={String(verdict.counted - verdict.diffCount)} tone="good" />
-          <Stat label="Ada selisih" value={String(verdict.diffCount)} tone={verdict.diffCount ? 'warn' : 'good'} />
+          <Stat label="Cocok" value={String(verdict.counted - verdict.staffDiffs)} tone="good" />
+          <Stat label="Ada selisih" value={String(verdict.staffDiffs)} tone={verdict.staffDiffs ? 'warn' : 'good'} />
         </div>
       )}
 
@@ -805,16 +849,23 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: {
           <ul className="divide-y divide-line">
             {list.map((i, idx) => (
               <li key={i.ingredientId} style={{ animationDelay: `${Math.min(idx, 10) * 25}ms` }} className="animate-rise flex items-center gap-3 px-2.5 py-3">
-                <span className="size-2.5 shrink-0 rounded-full" style={{ background: CHECK_TONE[i.status].dot }} />
+                <span className="size-2.5 shrink-0 rounded-full" style={{ background: inactive(i) ? 'var(--line-strong)' : CHECK_TONE[i.status].dot }} />
                 <div className="min-w-0 flex-1">
                   <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-tight font-semibold">
                     <span className="min-w-0">{i.name}</span>
                     <span className={cx('rounded-full px-2 py-px text-[10px] font-bold tracking-wide uppercase', CHECK_TONE[i.status].pill)}>{OPNAME_CHECK_LABEL[i.status]}</span>
+                    <StatePill item={i} />
                   </p>
                   <p className="mt-0.5 text-xs text-fg-muted tabular">
                     Sistem {formatNumber(i.systemQty)} → dihitung {formatNumber(i.countedQty)} {i.unit}
                     {inBaseNote(i)}
                   </p>
+                  {i.state && i.state !== 'applied' && i.state !== 'pending' && (
+                    <p className="text-xs text-fg-subtle">
+                      {i.state === 'rejected' ? `Ditolak ${i.resolvedBy || 'owner'}: stok tidak diubah` : `Diganti hitungan ${i.resolvedBy || 'berikutnya'}`}
+                      {i.resolvedAt ? ` · ${whenLabel(i.resolvedAt, done.opname.createdAt, tz)}` : ''}
+                    </p>
+                  )}
                   {(i.status === 'hilang' || i.status === 'wajar' || i.status === 'lebih') && (
                     <p className="text-xs text-fg-subtle tabular">
                       {i.usageQty > 0 ? `Terpakai ${formatNumber(i.usageQty)} ${i.unit}` : 'Tidak ada penjualan'} sejak hitungan{' '}
@@ -828,7 +879,7 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: {
                     <Check className="ml-auto size-5 text-success" />
                   ) : (
                     <>
-                      <span className={cx('block rounded-lg px-2 py-0.5 text-sm font-bold tabular', i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
+                      <span className={cx('block rounded-lg px-2 py-0.5 text-sm font-bold tabular', inactive(i) ? 'bg-surface-3 text-fg-subtle line-through' : i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
                         {i.diff > 0 ? '+' : ''}
                         {formatNumber(i.diff)} {i.unit}
                       </span>
@@ -854,13 +905,15 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: {
             {staffList.map((i) => (
               <li key={i.ingredientId} className="flex items-center justify-between gap-3 py-2.5">
                 <span className="min-w-0">
-                  <span className="block font-semibold">{i.name}</span>
+                  <span className="flex flex-wrap items-center gap-x-2 font-semibold">
+                    {i.name} <StatePill item={i} />
+                  </span>
                   <span className="text-xs text-fg-muted">
                     Dihitung {formatNumber(i.countedQty)} {i.unit}
                     {inBaseNote(i)}
                   </span>
                 </span>
-                <span className={cx('rounded-lg px-2.5 py-1 text-sm font-bold tabular', i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
+                <span className={cx('rounded-lg px-2.5 py-1 text-sm font-bold tabular', inactive(i) ? 'bg-surface-3 text-fg-subtle line-through' : i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
                   {i.diff > 0 ? '+' : ''}
                   {formatNumber(i.diff)} {i.unit}
                 </span>
@@ -874,13 +927,15 @@ function TodayOpnameView({ done, verdict, isOwner, error, onRedo, onChanged }: {
         </p>
       )}
 
+      {!isOwner && <HeldNote items={done.items} />}
+
       <BaseSummary bases={done.bases} />
 
       {isOwner && verdict.more > 0 && (
         <p className="flex items-start gap-2 rounded-2xl border border-[#3b6fd4]/25 bg-[#3b6fd4]/6 px-3.5 py-2.5 text-xs text-fg-muted">
           <PackagePlus className="mt-px size-4 shrink-0 text-[#2f5bea]" />
           <span>
-            <b className="text-fg">{verdict.more} bahan lebih banyak dari sistem.</b> Penyebab umum: barang masuk belum dicatat, takaran resep lebih besar dari kenyataan, atau hitungan yang dilebihkan. Stok sistem kini mengikuti hitungan ini; bila hitungannya dilebihkan, opname berikutnya akan menunjukkan kekurangan yang sama.
+            <b className="text-fg">{verdict.more} bahan lebih banyak dari sistem.</b> Penyebab umum: barang masuk belum dicatat, takaran resep lebih besar dari kenyataan, atau hitungan yang dilebihkan. Hitungan owner langsung jadi stok; hitungan karyawan yang janggal ditahan dulu sampai Anda setujui. Bila hitungan yang dilebihkan ikut disetujui, opname berikutnya akan menunjukkan kekurangan yang sama.
           </span>
         </p>
       )}
@@ -1089,6 +1144,7 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
   const diffs = result.items.filter((i) => i.diff !== 0);
   const value = diffs.reduce((s, i) => s + i.diffValue, 0);
   const match = result.items.length - diffs.length;
+  const held = result.items.filter((i) => i.state === 'pending').length;
   return (
     <div className="animate-rise flex flex-col gap-3">
       <section className="flex flex-col items-center gap-2 rounded-3xl border border-line bg-surface p-6 text-center shadow-card">
@@ -1096,7 +1152,7 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
           <Check className="size-8" strokeWidth={3} />
         </span>
         <p className="mt-1 text-xl font-extrabold tracking-tight">Opname {STATION_LABEL[station]} tersimpan</p>
-        <p className="text-fg-muted">Terima kasih! Stok sistem sudah disesuaikan dengan hitungan Anda.</p>
+        <p className="text-fg-muted">{held ? 'Terima kasih! Sebagian hitungan dicek owner dulu sebelum masuk stok.' : 'Terima kasih! Stok sistem sudah disesuaikan dengan hitungan Anda.'}</p>
       </section>
       <div className={cx('grid gap-2', isOwner ? 'grid-cols-3' : 'grid-cols-2')}>
         <Stat label="Cocok" value={String(match)} tone="good" />
@@ -1112,7 +1168,9 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
             {diffs.map((i) => (
               <li key={i.ingredientId} className="flex items-center justify-between gap-3 py-2.5">
                 <span className="min-w-0">
-                  <span className="block font-semibold">{i.name}</span>
+                  <span className="flex flex-wrap items-center gap-x-2 font-semibold">
+                    {i.name} <StatePill item={i} />
+                  </span>
                   <span className="text-xs text-fg-muted">
                     Dihitung {formatNumber(i.countedQty)} {i.unit}
                     {inBaseNote(i)}
@@ -1132,11 +1190,177 @@ function OpnameResultView({ result, station, isOwner, onDone }: { result: Opname
           <Sparkles className="size-5" /> Semua cocok dengan sistem. Mantap!
         </p>
       )}
+      {!isOwner && <HeldNote items={result.items} />}
       <BaseSummary bases={result.bases} />
       <Button size="lg" onClick={onDone}>
         Selesai
       </Button>
     </div>
+  );
+}
+
+const STATE_PILL: Partial<Record<ItemState, { label: string; cls: string }>> = {
+  pending: { label: 'Ditahan', cls: 'bg-warning/18 text-[#a16207]' },
+  rejected: { label: 'Ditolak', cls: 'bg-surface-3 text-fg-muted' },
+  superseded: { label: 'Diganti', cls: 'bg-surface-3 text-fg-muted' },
+};
+
+function StatePill({ item }: { item: { state?: ItemState } }) {
+  const p = item.state ? STATE_PILL[item.state] : undefined;
+  if (!p) return null;
+  return <span className={cx('rounded-full px-2 py-px text-[10px] font-bold tracking-wide uppercase', p.cls)}>{p.label}</span>;
+}
+
+/** Karyawan: hitungan yang janggal tidak langsung jadi stok; dijelaskan netral tanpa menuduh. */
+function HeldNote({ items }: { items: OpnameResult['items'] }) {
+  const held = items.filter((i) => i.state === 'pending').length;
+  if (!held) return null;
+  return (
+    <p className="flex items-start gap-2 rounded-2xl border border-warning/30 bg-warning/8 px-3.5 py-2.5 text-sm text-fg-muted">
+      <ShieldCheck className="mt-0.5 size-4 shrink-0 text-[#a16207]" />
+      <span>
+        <b className="text-fg">{held} hitungan dicek owner dulu</b> sebelum masuk stok, karena selisihnya cukup besar. Tidak perlu menghitung ulang; bila ada yang salah ketik, beri tahu owner.
+      </span>
+    </p>
+  );
+}
+
+/**
+ * Owner: hitungan karyawan yang janggal (kurang/lebih melewati batas wajar, atau belum ada pembanding) ditahan dan
+ * belum mengubah stok. Setujui = selisihnya masuk stok pada jam hitungan itu; tolak = stok tetap.
+ */
+function ApprovalPanel({ pending, focus, onFocused, onChanged }: { pending: NonNullable<Sheet['pending']>; focus: boolean; onFocused: () => void; onChanged: () => void }) {
+  const tz = useStoreTz();
+  const [details, setDetails] = useState<OpnameResult[] | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const key = pending.map((p) => p.id).join(',');
+  useEffect(() => {
+    setError('');
+    if (!pending.length) {
+      setDetails([]);
+      return;
+    }
+    Promise.all(pending.map((p) => api<OpnameResult>(`/opname/${p.id}`)))
+      .then(setDetails)
+      .catch((e) => setError(errorMessage(e)));
+  }, [key]);
+  useEffect(() => {
+    if (!focus || details === null) return;
+    document.getElementById('persetujuan')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    onFocused();
+  }, [focus, details]);
+
+  const resolve = async (d: OpnameResult, action: 'approve' | 'reject', ingredientIds?: string[]) => {
+    setBusy(`${d.opname.id}:${ingredientIds?.[0] ?? 'all'}:${action}`);
+    try {
+      const r = await api<{ count: number }>(`/opname/${d.opname.id}/resolve`, { method: 'POST', body: { action, ingredientIds } });
+      toast(action === 'approve' ? `${r.count} hitungan disetujui dan masuk stok` : `${r.count} hitungan ditolak, stok tetap`, action === 'approve' ? 'success' : 'info');
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    } finally {
+      setBusy('');
+      onChanged();
+    }
+  };
+
+  const now = new Date().toISOString();
+  const total = pending.reduce((n, p) => n + p.count, 0);
+  if (!pending.length)
+    return (
+      <p id="persetujuan" className="animate-rise flex scroll-mt-20 items-center gap-2 rounded-2xl bg-success/10 px-4 py-3 text-sm font-semibold text-success">
+        <ShieldCheck className="size-5 shrink-0" /> Tidak ada hitungan yang menunggu persetujuan.
+      </p>
+    );
+  return (
+    <section id="persetujuan" className="animate-rise scroll-mt-20 rounded-3xl border border-warning/40 bg-surface p-4 shadow-card">
+      <div className="flex items-start gap-3">
+        <span className="relative grid size-11 shrink-0 place-items-center rounded-2xl bg-warning text-on-warning">
+          <ShieldAlert className="size-6" />
+          <span className="absolute -top-1.5 -right-1.5 grid h-5 min-w-5 place-items-center rounded-full bg-danger px-1 text-[11px] font-extrabold text-white tabular">{total}</span>
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-lg leading-tight font-extrabold tracking-tight">Menunggu persetujuan</p>
+          <p className="mt-0.5 text-xs text-fg-muted">
+            Hitungan karyawan yang janggal belum mengubah stok. <b className="text-fg">Setujui</b> = angkanya jadi stok. <b className="text-fg">Tolak</b> = salah hitung, stok tetap. Menghitung ulang sendiri juga otomatis menggantikannya.
+          </p>
+        </div>
+      </div>
+      {error && (
+        <div className="mt-3">
+          <ErrorNote>{error}</ErrorNote>
+        </div>
+      )}
+      {!details && !error && <Skeleton className="mt-3 h-28" />}
+      {details?.map((d) => {
+        const st = pending.find((p) => p.id === d.opname.id)?.station;
+        const items = d.items.filter((i) => i.state === 'pending').sort((a, b) => a.diffValue - b.diffValue);
+        if (!items.length) return null;
+        return (
+          <div key={d.opname.id} className="mt-3 overflow-hidden rounded-2xl border border-line">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 bg-surface-2 px-3.5 py-2.5 text-sm">
+              {st && <span className="size-2.5 rounded-full" style={{ background: STATION_HUE[st] }} />}
+              <b>{st ? STATION_LABEL[st] : 'Opname'}</b>
+              <span className="text-fg-muted">
+                · {d.opname.userName} · {whenLabel(d.opname.createdAt, now, tz)}
+              </span>
+              {items.length > 1 && (
+                <span className="ml-auto flex gap-1.5">
+                  <Button size="sm" variant="soft" loading={busy === `${d.opname.id}:all:approve`} disabled={!!busy} onClick={() => void resolve(d, 'approve')}>
+                    Setujui semua
+                  </Button>
+                  <Button size="sm" variant="ghost" loading={busy === `${d.opname.id}:all:reject`} disabled={!!busy} onClick={() => void resolve(d, 'reject')}>
+                    Tolak semua
+                  </Button>
+                </span>
+              )}
+            </div>
+            <ul className="divide-y divide-line">
+              {items.map((i) => (
+                <li key={i.ingredientId} className="flex flex-col gap-2.5 px-3.5 py-3">
+                  <div className="flex items-start gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="flex flex-wrap items-center gap-x-2 leading-tight font-semibold">
+                        {i.name}
+                        <span className={cx('rounded-full px-2 py-px text-[10px] font-bold tracking-wide uppercase', CHECK_TONE[i.status].pill)}>
+                          {i.status === 'patokan' ? 'Belum ada pembanding' : OPNAME_CHECK_LABEL[i.status]}
+                        </span>
+                      </p>
+                      <p className="mt-0.5 text-xs text-fg-muted tabular">
+                        Sistem {formatNumber(i.systemQty)} → dihitung <b className="text-fg">{formatNumber(i.countedQty)}</b> {i.unit}
+                        {inBaseNote(i)}
+                      </p>
+                      {i.status !== 'patokan' && (
+                        <p className="text-xs text-fg-subtle tabular">
+                          {i.usageQty > 0 ? `Terpakai ${formatNumber(i.usageQty)} ${i.unit}` : 'Tidak ada penjualan'} sejak hitungan{' '}
+                          {i.prevBy && i.prevAt ? `${i.prevBy} ${whenLabel(i.prevAt, d.opname.createdAt, tz)}` : 'lalu'}
+                          {i.usageQty > 0 && ` · batas wajar ±${formatNumber(i.allowedQty)} ${i.unit}`}
+                        </p>
+                      )}
+                    </div>
+                    <span className="shrink-0 text-right">
+                      <span className={cx('block rounded-lg px-2 py-0.5 text-sm font-bold tabular', i.diff < 0 ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success')}>
+                        {i.diff > 0 ? '+' : ''}
+                        {formatNumber(i.diff)} {i.unit}
+                      </span>
+                      <span className="mt-0.5 block text-xs text-fg-muted tabular">{formatRupiah(i.diffValue)}</span>
+                    </span>
+                  </div>
+                  <div className="flex gap-2">
+                    <Button variant="success" className="flex-1" icon={<Check className="size-5" />} loading={busy === `${d.opname.id}:${i.ingredientId}:approve`} disabled={!!busy} onClick={() => void resolve(d, 'approve', [i.ingredientId])}>
+                      Setujui
+                    </Button>
+                    <Button variant="outline" className="flex-1" icon={<X className="size-5" />} loading={busy === `${d.opname.id}:${i.ingredientId}:reject`} disabled={!!busy} onClick={() => void resolve(d, 'reject', [i.ingredientId])}>
+                      Tolak
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
+    </section>
   );
 }
 

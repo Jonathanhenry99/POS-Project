@@ -6,6 +6,7 @@ import { need } from '../auth';
 import { audit, pool, tx, type Db } from '../db';
 import { HttpError, badRequest, dateRangeQuery, forbidden, notFound, parse } from '../http';
 import { stockChanged } from '../notify';
+import { pushToOwnersLater } from '../push';
 import { getIngredients, getSettings, getStockLevels, getTimezone, refreshBaseCosts, round3 } from '../repo';
 
 export const inventoryRouter = Router();
@@ -355,7 +356,8 @@ inventoryRouter.get('/opname/sheet', need('stock.opname'), async (req, res) => {
   const q = parse(z.object({ station }), req.query);
   const tz = await getTimezone(pool);
   const today = businessDate(new Date().toISOString(), tz);
-  const [levels, last, bases] = await Promise.all([
+  const isOwner = can(req.auth.user!.role, 'admin');
+  const [levels, last, bases, pending] = await Promise.all([
     getStockLevels(pool, { station: q.station }),
     pool.query(
       `select id, user_name as "userName", created_at as "createdAt" from opnames
@@ -363,8 +365,16 @@ inventoryRouter.get('/opname/sheet', need('stock.opname'), async (req, res) => {
       [q.station, today],
     ),
     opnameBases(pool, q.station),
+    // Hitungan karyawan yang ditahan menunggu persetujuan owner (semua stasiun & tanggal), supaya owner langsung melihatnya.
+    isOwner
+      ? pool.query(
+          `select o.id, o.station, o.user_name as "userName", o.created_at as "createdAt", count(*)::int as count
+           from opnames o join opname_items oi on oi.opname_id = o.id
+           where oi.state = 'pending' group by o.id order by o.created_at desc`,
+        )
+      : null,
   ]);
-  res.json({ station: q.station, businessDate: today, items: can(req.auth.user!.role, 'admin') ? levels : levels.map(hideSystemStock), bases, doneToday: last.rows[0] ?? null });
+  res.json({ station: q.station, businessDate: today, items: isOwner ? levels : levels.map(hideSystemStock), bases, doneToday: last.rows[0] ?? null, pending: pending?.rows ?? [] });
 });
 
 const opnameBody = z.object({
@@ -396,21 +406,47 @@ const opnameBody = z.object({
 });
 
 /**
+ * Pembanding tiap bahan saat opname disimpan: hitungan terakhir yang SUDAH jadi stok (bukan yang ditahan/ditolak),
+ * dan pemakaian tercatat (penjualan + void) sejak itu sampai `at`.
+ */
+async function checkBasis(db: Db, ids: string[], at: string, excludeId: string) {
+  const { rows } = await db.query<{ id: string; tolerancePct: number | null; firstCount: boolean; usageQty: number }>(
+    `select i.id, i.tolerance_pct as "tolerancePct", prev.at is null as "firstCount", coalesce(u.qty, 0)::float8 as "usageQty"
+     from ingredients i
+     left join lateral (
+       select o2.created_at as at from opname_items oi2 join opnames o2 on o2.id = oi2.opname_id
+       where oi2.ingredient_id = i.id and oi2.state = 'applied' and o2.id <> $3 and o2.created_at < $2
+       order by o2.created_at desc limit 1
+     ) prev on true
+     left join lateral (
+       select -sum(m.qty) as qty from stock_movements m
+       where m.ingredient_id = i.id and m.type in ('sale', 'void') and m.created_at > prev.at and m.created_at <= $2
+     ) u on true
+     where i.id = any($1::uuid[])`,
+    [ids, at, excludeId],
+  );
+  return new Map(rows.map((r) => [r.id, r]));
+}
+
+/**
  * Simpan hasil hitung fisik. Selisih (hitung - sistem) dicatat sebagai pergerakan 'opname'
  * sehingga stok sistem kembali sama dengan stok fisik. Idempotent berdasarkan ID dari klien.
+ * Hitungan karyawan yang janggal (kurang/lebih melewati batas wajar, atau belum ada pembanding) DITAHAN: stok belum
+ * diubah sampai owner menyetujui, dan owner diberi notifikasi. Hitungan owner selalu langsung jadi stok.
  */
 inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
   const id = parse(uuid, req.params.id);
   const b = parse(opnameBody, req.body);
   const user = req.auth.user!;
   const tz = await getTimezone(pool);
+  const staff = !can(user.role, 'admin');
   const result = await tx(async (c) => {
-    const { rowCount } = await c.query(
+    const { rows: created } = await c.query<{ created_at: string }>(
       `insert into opnames (id, station, business_date, user_id, user_name, note) values ($1,$2,$3,$4,$5,$6)
-       on conflict (id) do nothing`,
+       on conflict (id) do nothing returning created_at`,
       [id, b.station, businessDate(new Date().toISOString(), tz), user.id, user.name, b.note],
     );
-    if (!rowCount) return 'exists';
+    if (!created[0]) return { status: 'exists' as const, held: [] };
     // Satu stasiun cukup sekali dihitung karyawan per hari. Tanpa ini, karyawan bisa melihat selisihnya lalu
     // "menghitung ulang" dengan angka yang dilebihkan sehingga kekurangan tadi tertutup. Hitung ulang hanya oleh owner.
     if (!can(user.role, 'admin')) {
@@ -453,6 +489,14 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
     const ids = b.items.map((i) => i.ingredientId);
     await c.query('select id from ingredients where id = any($1::uuid[]) order by id for update', [ids]);
     const levels = new Map((await getStockLevels(c, { ids })).map((l) => [l.id, l]));
+    // Hitungan yang masih ditahan untuk bahan yang sama jadi terlewati: hitungan ini lebih baru.
+    await c.query(
+      "update opname_items set state = 'superseded', resolved_by_name = $3, resolved_at = now() where state = 'pending' and ingredient_id = any($1::uuid[]) and opname_id <> $2",
+      [ids, id, user.name],
+    );
+    const basis = staff ? await checkBasis(c, ids, created[0].created_at, id) : null;
+    const defaultTol = staff ? ((await getSettings(c)).stock?.tolerancePct ?? 3) : 3;
+    const held: { name: string; unit: string; counted: number; system: number; diff: number }[] = [];
     for (const item of b.items) {
       const level = levels.get(item.ingredientId);
       if (!level) throw badRequest('Bahan tidak ditemukan atau tidak aktif');
@@ -473,11 +517,16 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
         counted = round3(counted + fromBase);
       }
       const diff = round3(counted - level.stock);
+      // Karyawan: yang janggal ditahan untuk owner. Yang cocok/wajar langsung jadi stok.
+      const base = basis?.get(item.ingredientId);
+      const check = base ? opnameCheck({ diff, usageQty: base.usageQty, tolerancePct: base.tolerancePct ?? defaultTol, firstCount: base.firstCount }) : null;
+      const hold = !!check && diff !== 0 && (check.status === 'hilang' || check.status === 'lebih' || check.status === 'patokan');
       await c.query(
-        `insert into opname_items (opname_id, ingredient_id, system_qty, counted_qty, diff, unit_cost, detail) values ($1,$2,$3,$4,$5,$6,$7)`,
-        [id, item.ingredientId, level.stock, counted, diff, level.costPerUnit, detail ? JSON.stringify(detail) : null],
+        `insert into opname_items (opname_id, ingredient_id, system_qty, counted_qty, diff, unit_cost, detail, state) values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [id, item.ingredientId, level.stock, counted, diff, level.costPerUnit, detail ? JSON.stringify(detail) : null, hold ? 'pending' : 'applied'],
       );
-      if (diff !== 0) {
+      if (hold) held.push({ name: level.name, unit: level.unit, counted, system: level.stock, diff });
+      else if (diff !== 0) {
         await c.query(
           `insert into stock_movements (ingredient_id, qty, type, unit_cost, ref_type, ref_id, note, user_id)
            values ($1, $2, 'opname', $3, 'opname', $4, $5, $6)`,
@@ -485,12 +534,27 @@ inventoryRouter.put('/opname/:id', need('stock.opname'), async (req, res) => {
         );
       }
     }
-    await audit(c, user.id, 'create', 'opname', id, { station: b.station, count: b.items.length, bases: leftovers.map((l) => ({ name: l.base.name, qty: l.qty })) });
-    return 'created';
+    await audit(c, user.id, 'create', 'opname', id, { station: b.station, count: b.items.length, held: held.length, bases: leftovers.map((l) => ({ name: l.base.name, qty: l.qty })) });
+    return { status: 'created' as const, held };
   });
-  if (result === 'created') await stockChanged();
-  res.status(result === 'created' ? 201 : 200).json({ ok: true, status: result, ...(await opnameDetail(id)) });
+  if (result.status === 'created') await stockChanged();
+  if (result.held.length) await pushToOwnersLater(heldMessage(b.station, user.name, result.held));
+  res.status(result.status === 'created' ? 201 : 200).json({ ok: true, status: result.status, ...(await opnameDetail(id)) });
 });
+
+const numId = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 });
+
+/** Isi notifikasi ke HP owner untuk hitungan karyawan yang ditahan. */
+function heldMessage(st: 'bar' | 'kitchen' | 'umum', by: string, held: { name: string; unit: string; counted: number; system: number; diff: number }[]) {
+  const lines = held.slice(0, 3).map((h) => `${h.name} ${numId.format(h.counted)} ${h.unit} (sistem ${numId.format(h.system)})`);
+  const more = held.length > 3 ? ` +${held.length - 3} lainnya` : '';
+  return {
+    title: `Opname ${STATION_LABEL[st]} perlu dicek`,
+    body: `${by} menghitung ${lines.join(', ')}${more}. Stok belum diubah. Tap untuk setujui atau tolak.`,
+    url: `/stok?station=${st}&cek=1`,
+    tag: `opname-${st}`,
+  };
+}
 
 /**
  * Detail satu opname beserta penilaiannya per bahan: selisih dibandingkan pemakaian tercatat (penjualan + komplimen)
@@ -507,13 +571,13 @@ async function opnameDetail(id: string) {
       `select oi.ingredient_id as "ingredientId", i.name, i.unit, oi.system_qty as "systemQty", oi.counted_qty as "countedQty",
          oi.diff, (oi.diff * oi.unit_cost)::float8 as "diffValue", oi.detail, oi.unit_cost as "costPerUnit",
          i.tolerance_pct as "tolerancePct", prev.at is null as "firstCount", coalesce(u.qty, 0)::float8 as "usageQty",
-         prev.at as "prevAt", prev.by as "prevBy", prev.id as "prevId"
+         prev.at as "prevAt", prev.by as "prevBy", prev.id as "prevId", oi.state, oi.resolved_by_name as "resolvedBy", oi.resolved_at as "resolvedAt"
        from opname_items oi
        join opnames o on o.id = oi.opname_id
        join ingredients i on i.id = oi.ingredient_id
        left join lateral (
          select o2.id, o2.created_at as at, o2.user_name as by from opname_items oi2 join opnames o2 on o2.id = oi2.opname_id
-         where oi2.ingredient_id = oi.ingredient_id and o2.created_at < o.created_at
+         where oi2.ingredient_id = oi.ingredient_id and oi2.state = 'applied' and o2.created_at < o.created_at
          order by o2.created_at desc limit 1
        ) prev on true
        left join lateral (
@@ -541,6 +605,43 @@ async function opnameDetail(id: string) {
   return { opname: head[0], items, bases: bases.rows };
 }
 
+/** Owner menyetujui (jadikan stok) atau menolak (stok tetap) hitungan karyawan yang ditahan. */
+inventoryRouter.post('/opname/:id/resolve', need('admin'), async (req, res) => {
+  const id = parse(uuid, req.params.id);
+  const b = parse(z.object({ action: z.enum(['approve', 'reject']), ingredientIds: z.array(uuid).min(1).max(500).optional() }), req.body);
+  const user = req.auth.user!;
+  const count = await tx(async (c) => {
+    const { rows: head } = await c.query<{ created_at: string; user_id: string | null; note: string }>('select created_at, user_id, note from opnames where id = $1 for update', [id]);
+    if (!head[0]) throw notFound('Opname tidak ditemukan');
+    const { rows: items } = await c.query<{ ingredientId: string; diff: number; unitCost: number }>(
+      `select ingredient_id as "ingredientId", diff, unit_cost as "unitCost" from opname_items
+       where opname_id = $1 and state = 'pending' and ($2::uuid[] is null or ingredient_id = any($2::uuid[])) for update`,
+      [id, b.ingredientIds ?? null],
+    );
+    if (!items.length) throw badRequest('Tidak ada hitungan yang menunggu persetujuan (mungkin sudah disetujui, ditolak, atau bahannya sudah dihitung lagi)');
+    if (b.action === 'approve') {
+      // Selisih dicatat pada waktu hitungan itu, seolah langsung diterapkan saat itu. Penjualan sesudahnya tetap terpotong.
+      for (const it of items.filter((x) => x.diff !== 0)) {
+        await c.query(
+          `insert into stock_movements (ingredient_id, qty, type, unit_cost, ref_type, ref_id, note, user_id, created_at)
+           values ($1, $2, 'opname', $3, 'opname', $4, $5, $6, $7)`,
+          [it.ingredientId, it.diff, it.unitCost, id, head[0].note, head[0].user_id, head[0].created_at],
+        );
+      }
+    }
+    await c.query('update opname_items set state = $3, resolved_by_name = $4, resolved_at = now() where opname_id = $1 and ingredient_id = any($2::uuid[])', [
+      id,
+      items.map((i) => i.ingredientId),
+      b.action === 'approve' ? 'applied' : 'rejected',
+      user.name,
+    ]);
+    await audit(c, user.id, b.action, 'opname', id, { count: items.length });
+    return items.length;
+  });
+  if (b.action === 'approve') await stockChanged();
+  res.json({ ok: true, count, ...(await opnameDetail(id)) });
+});
+
 inventoryRouter.get('/opname/:id', need('stock.opname'), async (req, res) => {
   res.json(await opnameDetail(parse(uuid, req.params.id)));
 });
@@ -557,21 +658,27 @@ inventoryRouter.delete('/opname/:id', need('admin'), async (req, res) => {
   const info = await tx(async (c) => {
     const { rows } = await c.query<{ station: string; business_date: string; user_name: string; created_at: string }>('select station, business_date, user_name, created_at from opnames where id = $1 for update', [id]);
     if (!rows[0]) throw notFound('Opname tidak ditemukan');
-    const { rows: items } = await c.query<{ ingredientId: string; diff: number }>('select ingredient_id as "ingredientId", diff from opname_items where opname_id = $1', [id]);
+    // Hanya yang sudah jadi stok punya penyesuaian untuk dilipat; yang ditahan/ditolak/terlewati tidak.
+    const { rows: items } = await c.query<{ ingredientId: string; diff: number }>("select ingredient_id as \"ingredientId\", diff from opname_items where opname_id = $1 and state = 'applied'", [id]);
     const folded: { ingredientId: string; into: string; diff: number }[] = [];
     for (const it of items) {
       if (!it.diff) continue;
       // Hitungan berikutnya untuk bahan ini (bila ada).
-      const { rows: next } = await c.query<{ opnameId: string; unitCost: number; userId: string | null; note: string }>(
-        `select oi.opname_id as "opnameId", oi.unit_cost as "unitCost", o.user_id as "userId", o.note
+      const { rows: next } = await c.query<{ opnameId: string; unitCost: number; userId: string | null; note: string; state: string }>(
+        `select oi.opname_id as "opnameId", oi.unit_cost as "unitCost", o.user_id as "userId", o.note, oi.state
          from opname_items oi join opnames o on o.id = oi.opname_id
-         where oi.ingredient_id = $1 and o.created_at > $2 and o.id <> $3
+         where oi.ingredient_id = $1 and o.created_at > $2 and o.id <> $3 and oi.state in ('applied', 'pending')
          order by o.created_at asc limit 1 for update of oi`,
         [it.ingredientId, rows[0].created_at, id],
       );
       if (!next[0]) continue;
       const n = next[0];
       await c.query('update opname_items set system_qty = system_qty - $3, diff = diff + $3 where opname_id = $1 and ingredient_id = $2', [n.opnameId, it.ingredientId, it.diff]);
+      // Hitungan berikutnya yang masih ditahan belum punya pergerakan stok; selisihnya saja yang disesuaikan.
+      if (n.state === 'pending') {
+        folded.push({ ingredientId: it.ingredientId, into: n.opnameId, diff: it.diff });
+        continue;
+      }
       const { rowCount } = await c.query("update stock_movements set qty = qty + $3 where ref_type = 'opname' and ref_id = $1 and ingredient_id = $2", [n.opnameId, it.ingredientId, it.diff]);
       if (!rowCount) {
         await c.query(
@@ -597,8 +704,9 @@ inventoryRouter.get('/opname', need('admin'), async (req, res) => {
   const { rows } = await pool.query(
     `select o.id, o.station, o.business_date as "businessDate", o.user_name as "userName", o.note, o.created_at as "createdAt",
        count(oi.*)::int as "itemCount",
-       count(oi.*) filter (where oi.diff <> 0)::int as "diffCount",
-       coalesce(sum(oi.diff * oi.unit_cost), 0)::float8 as "diffValue"
+       count(oi.*) filter (where oi.diff <> 0 and oi.state in ('applied', 'pending'))::int as "diffCount",
+       count(oi.*) filter (where oi.state = 'pending')::int as "pendingCount",
+       coalesce(sum(oi.diff * oi.unit_cost) filter (where oi.state in ('applied', 'pending')), 0)::float8 as "diffValue"
      from opnames o left join opname_items oi on oi.opname_id = o.id
      where o.business_date between $1 and $2
      group by o.id order by o.created_at desc`,

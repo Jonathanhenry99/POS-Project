@@ -7,6 +7,7 @@ import { createApp } from '../src/app';
 import { pool, setPool } from '../src/db';
 import { migrate } from '../src/migrate';
 import { drainNotifications, setTransport } from '../src/notify';
+import { setPushSender } from '../src/push';
 import { seed } from '../src/seed';
 
 const app = createApp();
@@ -344,17 +345,47 @@ describe('stok & opname', () => {
         { ingredientId: lemon.id, countedQty: lemon.stock },
       ],
     };
+    // Owner menyalakan notifikasi aplikasi di HP-nya.
+    const pushed: { endpoint: string; payload: { title: string; body: string; url: string } }[] = [];
+    setPushSender(async (to, payload) => {
+      pushed.push({ endpoint: to.endpoint, payload: JSON.parse(payload) });
+      return { ok: true };
+    });
+    expect((await request(app).get('/api/push/key').set(asOwner()).expect(200)).body.publicKey).toMatch(/^[A-Za-z0-9_-]{80,}$/);
+    await request(app).post('/api/push/subscribe').set({ Authorization: `Bearer ${baristaToken}` }).send({ endpoint: 'https://push.example/x', keys: { p256dh: 'p'.repeat(20), auth: 'a'.repeat(12) } }).expect(403);
+    await request(app).post('/api/push/subscribe').set(asOwner()).send({ endpoint: 'https://push.example/owner-hp', keys: { p256dh: 'p'.repeat(20), auth: 'a'.repeat(12) } }).expect(201);
+
     const res = await request(app).put(`/api/opname/${id}`).set({ Authorization: `Bearer ${baristaToken}` }).send(body);
     expect(res.status).toBe(201);
     const beansRow = res.body.items.find((i: { name: string }) => i.name === 'Biji Kopi Arabika');
     expect(beansRow.diff).toBe(-40);
     expect(beansRow.diffValue).toBe(-40 * 150);
-    expect(await stockOf('Biji Kopi Arabika')).toBe(beans.stock - 40);
+    // Hitungan karyawan pertama (belum ada pembanding) dengan selisih: ditahan, stok belum berubah. Yang cocok langsung jadi stok.
+    expect(beansRow.state).toBe('pending');
+    expect(res.body.items.find((i: { name: string }) => i.name === 'Lemon').state).toBe('applied');
+    expect(await stockOf('Biji Kopi Arabika')).toBe(beans.stock);
+    await drainNotifications();
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0].payload).toMatchObject({ title: 'Opname Bar perlu dicek', url: '/stok?station=bar&cek=1' });
+    expect(pushed[0].payload.body).toMatch(/Biji Kopi Arabika .* \(sistem .*\)\. Stok belum diubah/);
+    const pend = (await request(app).get('/api/opname/sheet?station=bar').set(asOwner())).body.pending;
+    expect(pend).toEqual([expect.objectContaining({ id, count: 1 })]);
+    // Karyawan tidak melihat daftar yang ditahan.
+    expect((await request(app).get('/api/opname/sheet?station=bar').set({ Authorization: `Bearer ${baristaToken}` })).body.pending).toEqual([]);
 
     // Kirim ulang: tidak ada selisih ganda
     const again = await request(app).put(`/api/opname/${id}`).set({ Authorization: `Bearer ${baristaToken}` }).send(body);
     expect(again.status).toBe(200);
+    expect(await stockOf('Biji Kopi Arabika')).toBe(beans.stock);
+
+    // Owner menyetujui: selisihnya masuk stok. Karyawan tidak bisa menyetujui.
+    await request(app).post(`/api/opname/${id}/resolve`).set({ Authorization: `Bearer ${baristaToken}` }).send({ action: 'approve' }).expect(403);
+    const ok = (await request(app).post(`/api/opname/${id}/resolve`).set(asOwner()).send({ action: 'approve' }).expect(200)).body;
+    expect(ok.items.find((i: { name: string }) => i.name === 'Biji Kopi Arabika')).toMatchObject({ state: 'applied', resolvedBy: expect.any(String) });
     expect(await stockOf('Biji Kopi Arabika')).toBe(beans.stock - 40);
+    await request(app).post(`/api/opname/${id}/resolve`).set(asOwner()).send({ action: 'approve' }).expect(400);
+    expect((await request(app).get('/api/opname/sheet?station=bar').set(asOwner())).body.pending).toEqual([]);
+    setPushSender(null);
   });
 
   it('opname dengan kemasan: segel x isi bersih + (timbangan - berat wadah), dihitung server dan rinciannya tersimpan', async () => {
@@ -2016,5 +2047,67 @@ describe('batalkan hitungan yang salah input setelah dihitung ulang', () => {
     // Opname terbaru dihapus seperti biasa: stok kembali ke sebelum opname itu.
     await request(app).delete(`/api/opname/${revisi}`).set(H).expect(200);
     expect(await stock()).toBe(600);
+  });
+});
+
+describe('hitungan karyawan yang janggal ditahan', () => {
+  it('wajar langsung jadi stok; janggal ditahan; owner menolak / menghitung ulang; laporan hanya memakai yang jadi stok', async () => {
+    const H = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'owner', password: 'Teh-tarik-88' }).expect(200)).body.token}` };
+    const barista = { Authorization: `Bearer ${(await request(app).post('/api/auth/login').send({ username: 'barista', pin: '1111' }).expect(200)).body.token}` };
+    const pushed: string[] = [];
+    setPushSender(async (_to, payload) => {
+      pushed.push(JSON.parse(payload).body);
+      return { ok: true };
+    });
+    const id = (await request(app).post('/api/ingredients').set(H).send({ name: 'Susu Tahan Uji', unit: 'ml', station: 'kitchen', minStock: 0, costPerUnit: 10, tolerancePct: 3, initialStock: 2000 }).expect(201)).body.id as string;
+    const sheet = (await request(app).get('/api/opname/sheet?station=kitchen').set(H).expect(200)).body;
+    const others = sheet.items.filter((x: { opnameRequired: boolean; id: string }) => x.opnameRequired && x.id !== id).map((x: { id: string; stock: number }) => ({ ingredientId: x.id, countedQty: x.stock }));
+    const bases = (sheet.bases ?? []).map((b: { id: string }) => ({ baseId: b.id, countedQty: 0 }));
+    const count = async (who: Record<string, string>, qty: number) => {
+      const opId = randomUUID();
+      const r = (await request(app).put(`/api/opname/${opId}`).set(who).send({ station: 'kitchen', items: [{ ingredientId: id, countedQty: qty }, ...others], bases }).expect(201)).body;
+      return { opId, item: r.items.find((x: { ingredientId: string }) => x.ingredientId === id) };
+    };
+    const stock = async () => (await request(app).get('/api/opname/sheet?station=kitchen').set(H)).body.items.find((x: { id: string }) => x.id === id).stock;
+    const sell = (qty: number) => pool.query("insert into stock_movements (ingredient_id, qty, type) values ($1, $2, 'sale')", [id, -qty]);
+    // Karyawan hanya boleh sekali per stasiun per hari: geser opname dapur sebelumnya ke hari kemarin.
+    const clearToday = () => pool.query("update opnames set business_date = business_date - 1 where station = 'kitchen'");
+
+    // Patokan dari owner: 2000.
+    await count(H, 2000);
+    // Terpakai 1000, karyawan menghitung 985 (kurang 15, batas 30): wajar -> langsung jadi stok.
+    await sell(1000);
+    await clearToday();
+    const fine = await count(barista, 985);
+    expect(fine.item).toMatchObject({ status: 'wajar', state: 'applied' });
+    expect(await stock()).toBe(985);
+    // Terpakai 100, karyawan salah isi 0: kurang jauh -> ditahan, stok tetap 885.
+    await sell(100);
+    await clearToday();
+    const zero = await count(barista, 0);
+    expect(zero.item).toMatchObject({ status: 'hilang', state: 'pending', diff: -885 });
+    expect(await stock()).toBe(885);
+    await drainNotifications();
+    expect(pushed.at(-1)).toMatch(/Susu Tahan Uji 0 ml \(sistem 885\)/);
+    // Laporan selisih tidak memakai hitungan yang ditahan.
+    const variance = (await request(app).get(`/api/reports/stock-variance?from=2000-01-01&to=2100-01-01`).set(H).expect(200)).body;
+    const v = (variance.rows ?? variance).find((x: { ingredientId: string }) => x.ingredientId === id);
+    expect(v.opnameDiff).toBe(-15);
+    // Owner menolak: stok tetap.
+    await request(app).post(`/api/opname/${zero.opId}/resolve`).set(H).send({ action: 'reject' }).expect(200);
+    expect(await stock()).toBe(885);
+    expect((await request(app).get(`/api/opname/${zero.opId}`).set(H)).body.items.find((x: { ingredientId: string }) => x.ingredientId === id)).toMatchObject({ state: 'rejected' });
+
+    // Karyawan melebihkan (lebih jauh) lalu owner menghitung ulang: yang ditahan terlewati, hitungan owner jadi stok
+    // dan dibandingkan dengan hitungan terakhir yang jadi stok (985), bukan dengan yang ditahan.
+    await clearToday();
+    const inflated = await count(barista, 1500);
+    expect(inflated.item).toMatchObject({ status: 'lebih', state: 'pending' });
+    const owner = await count(H, 880);
+    expect(owner.item).toMatchObject({ state: 'applied', systemQty: 885, diff: -5, usageQty: 100, prevId: fine.opId });
+    expect((await request(app).get(`/api/opname/${inflated.opId}`).set(H)).body.items.find((x: { ingredientId: string }) => x.ingredientId === id)).toMatchObject({ state: 'superseded' });
+    await request(app).post(`/api/opname/${inflated.opId}/resolve`).set(H).send({ action: 'approve' }).expect(400);
+    expect(await stock()).toBe(880);
+    setPushSender(null);
   });
 });

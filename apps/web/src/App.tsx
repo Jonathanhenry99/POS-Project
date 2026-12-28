@@ -1,5 +1,5 @@
 import { lazy, Suspense, type ReactNode, useEffect } from 'react';
-import { Navigate, Route, Routes, useLocation } from 'react-router';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { can, type Permission } from '@mourden/shared';
 import { ConfirmHost, Toaster, toast } from './components/feedback';
 import { consumeWipedNotice } from './lib/sync';
@@ -88,6 +88,22 @@ function MustSetPassword() {
   return must && pathname !== '/kata-sandi' ? <Navigate to="/kata-sandi" replace /> : null;
 }
 
+/** Notifikasi aplikasi ditekan saat aplikasi sudah terbuka: pindah ke halaman tujuannya tanpa memuat ulang. */
+function NotificationLinks() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onMessage = (e: MessageEvent) => {
+      if (e.data?.type !== 'mourden:open' || typeof e.data.url !== 'string') return;
+      const url = new URL(e.data.url, window.location.origin);
+      if (url.origin === window.location.origin) navigate(url.pathname + url.search + url.hash);
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, [navigate]);
+  return null;
+}
+
 export function App() {
   const ready = useApp((s) => s.ready);
   useEffect(() => {
@@ -101,6 +117,7 @@ export function App() {
     <ErrorBoundary>
       <div className={cashier ? 'h-full' : 'workspace-theme h-full'}>
       <MustSetPassword />
+      <NotificationLinks />
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/kata-sandi" element={<Guard perm="admin"><SetPasswordPage /></Guard>} />

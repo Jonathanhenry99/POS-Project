@@ -1,6 +1,6 @@
-import { Circle, ClipboardCheck, FlaskConical, PackageMinus, PackagePlus, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { ArrowUpRight, Circle, ClipboardCheck, FlaskConical, PackageMinus, PackagePlus, Pencil, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { formatDateTime, formatNumber, formatRupiah, OPNAME_CHECK_LABEL, STATION_LABEL, type OpnameCheckStatus, type StockLevel, type Station } from '@mourden/shared';
 import { confirmDialog, toast } from '../../components/feedback';
 import { SearchSelect } from '../../components/SearchSelect';
@@ -465,10 +465,12 @@ interface OpnameRow {
   itemCount: number;
   diffCount: number;
   diffValue: number;
+  /** Bahan yang ditahan menunggu persetujuan owner. */
+  pendingCount?: number;
 }
 
 interface OpnameDetail {
-  items: { ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; status?: OpnameCheckStatus; allowedQty?: number; detail: { sealed?: number; gross?: number; containers?: number; packSize?: number; tare?: number; physical?: number; inBase?: number } | null }[];
+  items: { ingredientId: string; name: string; unit: string; systemQty: number; countedQty: number; diff: number; diffValue: number; status?: OpnameCheckStatus; allowedQty?: number; state?: 'applied' | 'pending' | 'rejected' | 'superseded'; resolvedBy?: string; detail: { sealed?: number; gross?: number; containers?: number; packSize?: number; tare?: number; physical?: number; inBase?: number } | null }[];
   bases?: { baseId: string; name: string; unit: string; countedQty: number; detail: { gross?: number; tare?: number } | null }[];
 }
 
@@ -522,6 +524,9 @@ function OpnameHistory() {
                 <p className="text-sm text-fg-muted">
                   {o.userName} · {o.itemCount} bahan · {o.diffCount} selisih
                 </p>
+                {!!o.pendingCount && (
+                  <span className="mt-1 inline-flex rounded-full bg-warning/18 px-2.5 py-0.5 text-xs font-bold text-[#a16207]">{o.pendingCount} ditahan, menunggu persetujuan</span>
+                )}
               </div>
               <span className={cx('font-semibold tabular', o.diffValue < 0 ? 'text-danger' : o.diffValue > 0 ? 'text-success' : 'text-fg-muted')}>{formatRupiah(o.diffValue)}</span>
             </button>
@@ -530,6 +535,12 @@ function OpnameHistory() {
       </ul>
       {open && (
         <Modal open onClose={() => setOpen(null)} title={`Opname ${STATION_LABEL[open.station]} · ${formatDateLabel(open.businessDate)}`} footer={<DeleteButton disabled={busy} onClick={() => void removeOpname(open)}>Hapus opname</DeleteButton>}>
+          {!!open.pendingCount && (
+            <Link to={`/stok?station=${open.station}&cek=1`} className="press mb-3 flex items-center justify-between gap-3 rounded-2xl bg-warning/12 px-3.5 py-3 text-sm font-semibold text-[#a16207] hover:bg-warning/20">
+              {open.pendingCount} hitungan ditahan dan belum masuk stok. Setujui atau tolak di halaman Stok.
+              <ArrowUpRight className="size-4 shrink-0" />
+            </Link>
+          )}
           {!detail.data ? (
             <Spinner className="mx-auto my-6" />
           ) : (
@@ -549,6 +560,11 @@ function OpnameHistory() {
                     <td className="py-2">
                       {i.name}
                       {i.detail && countDetail(i.detail) && <span className="block text-xs text-fg-subtle tabular">{countDetail(i.detail)}</span>}
+                      {i.state && i.state !== 'applied' && (
+                        <span className={cx('mt-0.5 block text-xs font-semibold', i.state === 'pending' ? 'text-[#a16207]' : 'text-fg-subtle')}>
+                          {i.state === 'pending' ? 'Ditahan: belum masuk stok' : i.state === 'rejected' ? `Ditolak ${i.resolvedBy}: tidak masuk stok` : `Diganti hitungan ${i.resolvedBy}: tidak masuk stok`}
+                        </span>
+                      )}
                     </td>
                     <td className="py-2 text-right tabular">{formatNumber(i.systemQty)}</td>
                     <td className="py-2 text-right tabular">{formatNumber(i.countedQty)}</td>
